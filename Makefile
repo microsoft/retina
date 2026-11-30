@@ -43,8 +43,6 @@ OS_VERSION		?= ltsc2022
 
 CONTAINER_BUILDER ?= docker
 CONTAINER_RUNTIME ?= docker
-# Capture local-build selections before applying single-image packaging defaults.
-WINDOWS_LOCAL_YEARS := $(or $(YEAR),$(WINDOWS_YEARS),2022 2025)
 YEAR 			  ?= 2022
 
 ALL_ARCH.linux = amd64 arm64
@@ -71,9 +69,6 @@ WINDOWS_YEARS ?= 2022
 WINDOWS_DOCKER ?= docker
 REPO_PATH ?= .
 BINARIES_PATH ?= output/windows_$(GOARCH)
-WINDOWS_LOCAL_BINARIES ?= output/local/windows_$(GOARCH)
-WINDOWS_LOCAL_TAG = $(TAG)-local-windows-ltsc$(YEAR)-amd64
-WINDOWS_LOCAL_ARCHIVE ?= $(ARTIFACTS_DIR)/retina-agent-$(WINDOWS_LOCAL_TAG).tar
 
 # for windows os, add year to the platform tag
 ifeq ($(OS),windows)
@@ -289,19 +284,7 @@ retina-image: ## build the retina linux container image.
 				TARGET=$$target; \
 	done
 
-.PHONY: make-win check-windows-platform check-windows-local check-windows-build retina-image-win-local retina-image-win build-windows-binaries
-
-make-win: BUILDX_ACTION ?= --push
-make-win: ## cross-build and push both development Windows images; set YEAR for one version.
-	@if [ "$(words $(WINDOWS_LOCAL_YEARS))" -gt 1 ] && [ -z "$(strip $(BUILDX_ACTION))" ] && [ "$(origin WINDOWS_LOCAL_ARCHIVE)" != "file" ]; then \
-		echo "Set YEAR=2022 or YEAR=2025 when overriding WINDOWS_LOCAL_ARCHIVE." >&2; exit 1; \
-	fi
-	$(MAKE) check-windows-local YEAR="$(WINDOWS_LOCAL_YEARS)"
-	$(MAKE) build-windows-binaries BUILD_DIR="$(REPO_ROOT)/$(WINDOWS_LOCAL_BINARIES)" APP_INSIGHTS_ID=
-	@set -e; \
-	for year in $(WINDOWS_LOCAL_YEARS); do \
-		$(MAKE) retina-image-win-local YEAR=$$year BUILDX_ACTION="$(BUILDX_ACTION)"; \
-	done
+.PHONY: check-windows-platform check-windows-build retina-image-win build-windows-binaries
 
 check-windows-platform:
 	@set -e; \
@@ -318,32 +301,6 @@ check-windows-platform:
 		esac; \
 	done
 
-check-windows-local:
-	$(MAKE) check-windows-platform WINDOWS_YEARS="$(YEAR)"
-	@$(WINDOWS_DOCKER) buildx version > /dev/null || { \
-		echo "Local Windows assembly requires Docker Buildx." >&2; exit 1; \
-	}
-
-retina-image-win-local: check-windows-local ## package local Windows binaries; set BUILDX_ACTION=--push to publish.
-	@set -e; \
-	for binary in controller.exe captureworkload.exe; do \
-		if [ ! -f "$(REPO_ROOT)/$(WINDOWS_LOCAL_BINARIES)/$$binary" ]; then \
-			echo "Missing $(WINDOWS_LOCAL_BINARIES)/$$binary. Run make make-win YEAR=$(YEAR)." >&2; exit 1; \
-		fi; \
-	done; \
-	echo "LOCAL DEVELOPMENT ONLY: unsigned binaries, no CVE-2013-3900 registry hardening; not for production." >&2
-	@mkdir -p "$(dir $(WINDOWS_LOCAL_ARCHIVE))"
-	$(WINDOWS_DOCKER) buildx build \
-		--platform windows/amd64 \
-		--provenance=false \
-		--file hack/windows/Dockerfile.local \
-		--build-arg OS_VERSION=ltsc$(YEAR) \
-		--build-arg BINARIES_PATH=$(WINDOWS_LOCAL_BINARIES) \
-		--tag $(IMAGE_REGISTRY)/$(RETINA_IMAGE):$(WINDOWS_LOCAL_TAG) \
-		$(if $(strip $(BUILDX_ACTION)),$(BUILDX_ACTION),--output "type=docker,dest=$(WINDOWS_LOCAL_ARCHIVE)") \
-		"$(REPO_ROOT)"
-	$(if $(strip $(BUILDX_ACTION)),@echo "Built Windows development image: $(IMAGE_REGISTRY)/$(RETINA_IMAGE):$(WINDOWS_LOCAL_TAG)",@echo "Local Windows image archive: $(WINDOWS_LOCAL_ARCHIVE)")
-
 check-windows-build: check-windows-platform
 	@set -e; \
 	docker_os=$$($(WINDOWS_DOCKER) info --format '{{.OSType}}') || { \
@@ -359,7 +316,7 @@ retina-image-win: check-windows-build ## package prebuilt Windows binaries witho
 	@set -e; \
 	for binary in controller.exe captureworkload.exe; do \
 		if [ ! -f "$(REPO_ROOT)/$(BINARIES_PATH)/$$binary" ]; then \
-			echo "Missing $(BINARIES_PATH)/$$binary. Use make make-win for a local unsigned build, or supply prebuilt binaries via BINARIES_PATH." >&2; exit 1; \
+			echo "Missing $(BINARIES_PATH)/$$binary. Supply prebuilt binaries via BINARIES_PATH." >&2; exit 1; \
 		fi; \
 	done
 	set -e; \
