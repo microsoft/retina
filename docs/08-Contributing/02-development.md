@@ -90,6 +90,38 @@ make retina-image # also pushes to image registry
 make retina-operator-image
 ```
 
+#### Windows agent images
+
+##### Native Windows packaging
+
+On a matching Windows Docker host, package prebuilt binaries (signed for
+production) without rebuilding or signing them:
+
+```bash
+make retina-image-win WINDOWS_YEARS=2025 TAG=local \
+  REPO_PATH=. BINARIES_PATH=output/windows_amd64
+```
+
+To cross-compile the binaries separately, run `make build-windows-binaries`;
+the default output is `output/windows_amd64`. Both Windows variants use the same
+binaries, but their production Dockerfiles require native Windows registry commands.
+
+##### Multi-platform manifests
+
+After publishing production-style Windows and Linux images under the same base tag:
+
+```bash
+make manifest-retina-image TAG=<tag> WINDOWS_YEARS="2025 2022"
+```
+
+Keep WS2025 first: affected WS2025 containerd versions select the first Windows
+variant even when `os.version` metadata is present.
+
+The agent manifest helper preserves Windows `os.version` metadata: `10.0.20348.*` for
+2022 and `10.0.26100.*` for 2025. Validate image selection, startup, metrics, and
+captures on AKS nodes of both versions; unit and image-build checks do not replace
+runtime validation after containerd updates.
+
 ### Scanning container images
 
 Build and load all five Linux images locally before scanning them:
