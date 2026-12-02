@@ -1,5 +1,8 @@
 # Windows plugins
 
+Windows nodes require Kubernetes 1.28 or later. Retina uses in-cluster service
+account credentials; generating a kubeconfig from the host is no longer supported.
+
 1. Cordon all windows nodes. Until the below selector is added, needed so helm install isn't blocked.
 2. Install Linux Retina helm chart.
 
