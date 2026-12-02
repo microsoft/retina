@@ -166,6 +166,23 @@ debug   packetforward   Received PacketForward data     {"Data": "IngressBytes:8
 
 ### Test
 
+#### Windows E2E
+
+The E2E suite runs once in one cluster with a WS2022 and a WS2025 node pool, using the same
+multi-platform Retina image tag. Windows metrics are checked per version on a pod pinned to
+that version's node, and the run fails if a node's running Retina image has the wrong
+`os.version` (for example a WS2025 node selecting the WS2022 image).
+
+```bash
+go test -v ./test/e2e/. -tags=e2e -timeout 75m -count=1 \
+  -args -image-tag=<tag> -image-registry=<registry> -image-namespace=<namespace>
+```
+
+The tag must contain both Windows images, WS2025 first. Use `-windows-year=2022` or `2025`
+to test one version against a cluster with only that pool. The suite enables test signing and
+modifies node drivers, so use disposable clusters. WS2022 nodes get eBPF and XDP installed by
+`install-ebpf-xdp.ps1`; WS2025 node images already include them, so the script only enables them.
+
 ```bash
 make test # run unit-tests locally
 make test-image # run tests in docker container

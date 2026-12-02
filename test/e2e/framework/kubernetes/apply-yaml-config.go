@@ -29,6 +29,7 @@ type ApplyYamlConfig struct {
 	KubeConfigFilePath string
 	YamlFilePath       string
 	ContainerImage     string
+	TemplateValues     map[string]string // placeholder -> value, replaced in the YAML
 }
 
 func (a *ApplyYamlConfig) Run() error {
@@ -66,6 +67,9 @@ func (a *ApplyYamlConfig) Run() error {
 			return fmt.Errorf("%w: %s", errContainerImagePlaceholderNotFound, a.YamlFilePath)
 		}
 		yamlFile = bytes.ReplaceAll(yamlFile, []byte(containerImagePlaceholder), []byte(a.ContainerImage))
+	}
+	for placeholder, value := range a.TemplateValues {
+		yamlFile = bytes.ReplaceAll(yamlFile, []byte(placeholder), []byte(value))
 	}
 
 	reader := bytes.NewReader(yamlFile)

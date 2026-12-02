@@ -19,7 +19,10 @@ spec:
         command:
           - powershell.exe
           - -command
-          - '& .\install-ebpf-xdp.ps1 ; while ($true) { Start-Sleep -Seconds 300; }'
+          # Exit non-zero when the script fails so Kubernetes restarts the container and retries.
+          # Without this a failure (for example a download error right after the test-signing
+          # reboot) leaves the container in the keep-alive loop and never becomes ready.
+          - 'try { & .\install-ebpf-xdp.ps1 } catch { Write-Error $_ -ErrorAction Continue; exit 1 }; while ($true) { Start-Sleep -Seconds 300; }'
         readinessProbe:
           exec:
             command:
