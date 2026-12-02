@@ -14,9 +14,12 @@ COPY . .
 # Keep fixed RPM pins until the base image includes them; verify both architectures before removing.
 RUN tdnf install -y \
 	expat-2.10.0-1.azl3 \
+	gpgme-1.23.2-3.azl3 \
 	jq \
 	krb5-1.21.3-8.azl3 \
 	libxml2-2.11.5-11.azl3 \
+	openssl-3.3.7-9.azl3 \
+	openssl-libs-3.3.7-9.azl3 \
 	pcre2-10.48-1.azl3 \
 	popt-1.19-2.azl3 \
 	sqlite-libs-3.44.0-5.azl3 \
