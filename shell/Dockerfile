@@ -44,6 +44,7 @@ RUN tdnf install -y \
 	ebtables-legacy \
 	ethtool \
 	expat-2.10.0-1.azl3 \
+	gpgme-1.23.2-3.azl3 \
 	iperf3 \
 	iproute \
 	ipset \
@@ -59,6 +60,8 @@ RUN tdnf install -y \
 	nmap \
 	nmap-ncat \
 	openssh \
+	openssl-3.3.7-9.azl3 \
+	openssl-libs-3.3.7-9.azl3 \
 	pcre2-10.48-1.azl3 \
 	popt-1.19-2.azl3 \
 	procps-ng \

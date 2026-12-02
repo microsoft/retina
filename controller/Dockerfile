@@ -126,9 +126,12 @@ RUN tdnf install -y \
     clang \
     bpftool \
     expat-2.10.0-1.azl3 \
+    gpgme-1.23.2-3.azl3 \
     iproute \
     iptables \
     krb5-1.21.3-8.azl3 \
+    openssl-3.3.7-9.azl3 \
+    openssl-libs-3.3.7-9.azl3 \
     pcre2-10.48-1.azl3 \
     popt-1.19-2.azl3 \
     sqlite-libs-3.44.0-5.azl3 \
