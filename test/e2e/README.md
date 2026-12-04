@@ -54,3 +54,43 @@ For sample test, please check out:
   - **benchmark**: Metrics collected from a baseline just after creating the cluster, used for comparison purposes. Retina is not installed at this point.
   - **result**: Metrics collected from the test run after installing Retina, representing the actual performance data.
   - **regression**: Metrics indicating any performance degradation compared to the benchmark. It is measured as percentage degradation from benchmark.
+
+## Windows E2E
+
+The Windows E2E runs in one cluster with a WS2022 (`win22`) and a WS2025 (`win25`) node pool, using the same multi-platform Retina image tag. Linux, Hubble and capture scenarios run once; the Windows metric scenarios run once per Windows version.
+
+### Run order
+
+1. The `install-ebpf-xdp` DaemonSet prepares every Windows node (see below), then the test waits for it to be ready.
+2. The BPF maps are loaded and pinned.
+3. **Basic phase:** `CiliumOnWindows` is set to 0, Retina is installed, each Windows node's running Retina image `os.version` is checked against its Windows build, and the HNS metrics are validated per version.
+4. **Advanced phase:** `CiliumOnWindows` is set to 1, Retina is upgraded with the advanced profile, and the eBPF metrics are validated per version.
+5. The BPF maps are unpinned.
+
+Each version's metrics are checked on a pod pinned to that version's node, and the Retina agent on the same node is the one scraped.
+
+### Running it
+
+See [Windows E2E](../../docs/08-Contributing/02-development.md) in the development guide. The image tag must contain both Windows images, WS2025 first. `-windows-year=all` (default), `2022` or `2025` selects the versions; a single version needs a cluster with only that pool. Use disposable clusters, because the suite enables test signing and changes node drivers.
+
+### Windows eBPF node setup
+
+[`tools/event-writer/install-ebpf-xdp.ps1`](./tools/event-writer/install-ebpf-xdp.ps1) runs on every Windows node to prepare it for the eBPF metrics tests:
+
+- **Both versions:** enables test signing and reboots (the test-only event writer driver is not production-signed), sets `CiliumOnWindows` to 1, and writes a ready file that the pod's readiness probe checks.
+- **WS2022:** the node image has no eBPF, so the script installs the pinned eBPF 1.1.0 MSI, XDP, the VC++ runtime and `retinaebpfapi.dll`.
+- **WS2025:** the node image already ships eBPF 1.5.0, XDP, the VC++ runtime and `retinaebpfapi.dll`, with the drivers disabled. The script only starts the `eBPFCore`, `NetEbpfExt`, `XDP` and `eBPFSvc` services and copies `EbpfApi.dll` to System32.
+
+The event writer stands in for Cilium on Windows: it writes the events that Retina's `ebpfwindows` plugin reads from the pinned maps. This setup simulates Windows Cilium Networking rather than running it.
+
+### Debugging the installer
+
+If the `install-ebpf-xdp` pods are not ready, check their logs. The container exits non-zero and restarts when the script fails, and the node reboots once for test signing, so the previous container's logs are often the useful ones:
+
+```bash
+kubectl -n install-ebpf-xdp logs -l name=install-ebpf-xdp --previous
+```
+
+### Not covered
+
+Windows packet capture and Windows network policy (Azure NPM is used for the Linux drop scenarios only).

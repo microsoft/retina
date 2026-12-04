@@ -3,6 +3,12 @@
 # This script performs Windows node setup required for Retina e2e tests.
 
 # Version configuration
+# These versions are only installed on Windows Server 2022. Windows Server 2025 node images already
+# ship eBPF for Windows 1.5.0, so Enable-PreinstalledEbpfXdp just starts it.
+# TODO: the event writer is built against the eBPF 1.1.0 SDK (packages.config, event_writer.vcxproj and
+# ebpfVersion in .azure-pipelines/ci.yml). It works on the 1.5.0 runtime, but moving the SDK, this version
+# and the Windows Server 2022 install to 1.5.0 would remove the mismatch. That needs a rebuilt event-writer
+# image and a check of the 1.5.0 MSI on Windows Server 2022.
 $Script:eBPFVersion = "1.1.0"
 $Script:RetinaEbpfAPIVersion = "1.6.0"
 $Script:XDPRuntimeVersion = "1.3.0"
@@ -699,6 +705,50 @@ Function Install-XDP
 
 <#
  .Name
+   Enable-PreinstalledEbpfXdp
+
+ .Synopsis
+   Starts the eBPF and XDP for Windows drivers that ship with AKS Windows Server 2025 node images.
+
+ .Description
+   Why WS2025 does not use Install-eBPF, Install-XDP, Install-VCRuntime and Install-RetinaEbpfAPI:
+   AKS Windows Server 2025 images already include eBPF for Windows (1.5.0), XDP, the VC++ runtime
+   and retinaebpfapi.dll, but leave the driver services disabled unless Windows Cilium Networking
+   is enabled on the cluster. Installing our pinned eBPF 1.1.0 MSI over that does not work: the MSI
+   only creates the driver services on a fresh install, not on repair. WS2022 images ship none of
+   this, so they still use the Install-* functions.
+
+   The event writer was built against the 1.1.0 SDK but loads and pins its maps on the 1.5.0
+   runtime, so it is enough to start what the image already has.
+
+   Returns TRUE once the services are running and EbpfApi.dll is available in System32.
+#>
+Function Enable-PreinstalledEbpfXdp
+{
+   Try
+   {
+      # The services are Stopped and Disabled in the node image. Manual is enough: the container
+      # starts them itself, and runs again (and restarts them) after every node reboot.
+      ForEach($name in @('eBPFCore', 'NetEbpfExt', 'XDP', 'eBPFSvc'))
+      {
+         Set-Service -Name $name -StartupType Manual -ErrorAction Stop
+         Start-Service -Name $name -ErrorAction Stop
+      }
+
+      # The image only has EbpfApi.dll under Program Files. retinaebpfapi.dll looks for it in System32.
+      Copy-Item -Path "$($env:ProgramFiles)\ebpf-for-windows\EbpfApi.dll" -Destination "$($env:WinDir)\System32\EbpfApi.dll" -Force -ErrorAction Stop
+   }
+   Catch
+   {
+      Write-Error -Message:"Failed to enable the preinstalled eBPF and XDP for Windows: $_"
+      Return $false
+   }
+
+   Return $true
+}
+
+<#
+ .Name
    Install-EbpfXdp
 
  .Synopsis
@@ -739,7 +789,9 @@ Function Install-EbpfXdp
    
       If ($null -eq $existing) {
          Write-Host "CiliumOnWindows not found, creating it"
-         New-ItemProperty -Path $hnsPath -Name $valueName -PropertyType DWORD -Value 1 -Force
+         # Out-Null matters: any output here would be returned from this function together with
+         # $true/$false, and the caller's If(-Not (Install-EbpfXdp)) would then never see a failure.
+         New-ItemProperty -Path $hnsPath -Name $valueName -PropertyType DWORD -Value 1 -Force | Out-Null
       } else {
          If ($existing.CiliumOnWindows -ne 1) {
             Write-Host "Setting CiliumOnWindows to 1"
@@ -747,13 +799,23 @@ Function Install-EbpfXdp
          }
       }
 
-      If(-Not (Install-eBPF)) {Throw}
+      # Build 26100 is Windows Server 2025. Its node image already has eBPF and XDP, which only
+      # need enabling. Older builds (WS2022, build 20348) have nothing installed, so install it all.
+      If((Get-CimInstance Win32_OperatingSystem).BuildNumber -ge 26100)
+      {
+         If(-Not (Enable-PreinstalledEbpfXdp)) {Throw}
+      }
+      Else
+      {
+         # The VC++ runtime must come first: XDP's native tooling fails to load without it.
+         If(-Not (Install-VCRuntime)) {Throw}
 
-      If(-Not (Install-XDP)) {Throw}
+         If(-Not (Install-eBPF)) {Throw}
 
-      If(-Not (Install-VCRuntime)) {Throw}
+         If(-Not (Install-XDP)) {Throw}
 
-      If(-Not (Install-RetinaEbpfAPI)) {Throw}
+         If(-Not (Install-RetinaEbpfAPI)) {Throw}
+      }
 
       Write-Host 'eBPF and XDP for Windows is installed successfully'
       write-Host 'Create the probe ready file'

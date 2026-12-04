@@ -514,7 +514,8 @@ extends:
                       # Keep the E2E tag independent of the pipeline's build TAG.
                       export TAG="${E2E_IMAGE_TAG:?E2E image tag is required}"
                       export AZURE_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
-                      go test -v ./test/e2e/. -timeout 60m -tags=e2e -count=1 -args \
+                      go test -v ./test/e2e/. -timeout 75m -tags=e2e -count=1 -args \
+                        -windows-year=all \
                         -image-tag="$TAG" \
                         -image-registry="$IMAGE_REGISTRY" \
                         -image-namespace="$IMAGE_NAMESPACE"

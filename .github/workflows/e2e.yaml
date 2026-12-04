@@ -161,7 +161,7 @@ jobs:
             DELETE_INFRA=true
           fi
 
-          go test -v ./test/e2e/. -timeout 60m -tags=e2e -count=1  -args -image-tag="$IMAGE_TAG" -image-registry="$IMAGE_REGISTRY" -image-namespace="$IMAGE_NAMESPACE" -create-infra="$CREATE_INFRA" -delete-infra="$DELETE_INFRA"
+          go test -v ./test/e2e/. -timeout 75m -tags=e2e -count=1  -args -image-tag="$IMAGE_TAG" -image-registry="$IMAGE_REGISTRY" -image-namespace="$IMAGE_NAMESPACE" -create-infra="$CREATE_INFRA" -delete-infra="$DELETE_INFRA"
 
       - name: Cleanup resource group
         if: always()
