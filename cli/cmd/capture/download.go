@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -32,14 +34,18 @@ import (
 	"go.uber.org/zap"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/kubectl/pkg/scheme"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
+	"k8s.io/utils/ptr"
 )
 
 // NodeOS represents the operating system of a Kubernetes node
@@ -69,6 +75,21 @@ const (
 	linuxFileCheckScript = `if [ -r "$1" ]; then echo ` + fileExistsMarker + `; fi`
 )
 
+const (
+	// downloadPodMaxLifetimeSeconds bounds how long a download pod can run, even if the CLI is killed before it
+	// deletes the pod: it's the pod's activeDeadlineSeconds and the length of its keep-alive command. At the deadline
+	// the container is stopped, but the pod object stays (Failed) until it's deleted. The CLI deletes the pod as soon
+	// as the download ends, so this only needs to leave room for reading a large file.
+	downloadPodMaxLifetimeSeconds = 1800
+	// downloadPodNonRootUser is the user the Linux download container runs as. Capture files and directories are
+	// world-readable (0644 / 0755), so root isn't needed to read them.
+	downloadPodNonRootUser   = 65534
+	downloadPodDeleteTimeout = 30 * time.Second
+	// downloadCreateIDAnnotationKey holds an ID unique to each download pod create.
+	downloadCreateIDAnnotationKey = captureLabels.LabelPrefix + "/download-create-id"
+	windowsShell                  = "cmd"
+)
+
 // hostPath and fileName come from pod annotations, which are not guaranteed
 // to have gone through Capture-creation-time validation (an attacker with
 // pod-create permission can set them directly), so both are checked here
@@ -81,6 +102,8 @@ const (
 var ErrUnsafeDownloadPath = errors.New("hostPath or file name in the capture pod annotations is not allowed")
 
 var errUnsafeFileName = errors.New("file name must be a single path segment without unsafe characters")
+
+var errUnsafeBlobName = errors.New(`blob name must be a file name: no "/" or "\", and not "." or ".."`)
 
 // blobStorageSender replaces the storage client's sender when set (tests only, to disable retries).
 var blobStorageSender storage.Sender
@@ -127,6 +150,9 @@ type DownloadCmd struct {
 	KeepAliveCommand []string
 	FileCheckCommand []string
 	FileReadCommand  []string
+	// SecurityContext is the download container's security context; nil on Windows, where the Linux settings
+	// don't apply.
+	SecurityContext *corev1.SecurityContext
 }
 
 // DownloadService encapsulates the download functionality and shared dependencies
@@ -136,6 +162,8 @@ type DownloadService struct {
 	namespace  string
 	// hostPathBaseDir is the node directory that capture files must be in.
 	hostPathBaseDir string
+	// execInPod runs a command in the download pod; createDownloadExec outside tests.
+	execInPod func(ctx context.Context, pod *corev1.Pod, command []string) (string, error)
 }
 
 // Key represents a unique capture identifier
@@ -147,12 +175,14 @@ type Key struct {
 // NewDownloadService creates a new download service with shared dependencies. Only capture files under
 // hostPathBaseDir (DefaultHostPathBaseDir when empty) are downloaded.
 func NewDownloadService(kubeClient kubernetes.Interface, config *rest.Config, namespace, hostPathBaseDir string) *DownloadService {
-	return &DownloadService{
+	ds := &DownloadService{
 		kubeClient:      kubeClient,
 		config:          config,
 		namespace:       namespace,
 		hostPathBaseDir: hostPathBaseDir,
 	}
+	ds.execInPod = ds.createDownloadExec
+	return ds
 }
 
 func getDownloadCmd(node *corev1.Node, hostPath, fileName, hostPathBaseDir string) (*DownloadCmd, error) {
@@ -203,9 +233,9 @@ func getDownloadCmd(node *corev1.Node, hostPath, fileName, hostPathBaseDir strin
 			ContainerImage:   getWindowsContainerImage(node),
 			SrcFilePath:      srcFilePath,
 			MountPath:        mountPath,
-			KeepAliveCommand: []string{"cmd", "/c", "echo Download pod ready & ping -n 3601 127.0.0.1 > nul"},
-			FileCheckCommand: []string{"cmd", "/c", "if", "exist", srcFilePath, "echo", fileExistsMarker},
-			FileReadCommand:  []string{"cmd", "/c", "type", srcFilePath},
+			KeepAliveCommand: []string{windowsShell, "/c", fmt.Sprintf("echo Download pod ready & ping -n %d 127.0.0.1 > nul", downloadPodMaxLifetimeSeconds+1)},
+			FileCheckCommand: []string{windowsShell, "/c", "if", "exist", srcFilePath, "echo", fileExistsMarker},
+			FileReadCommand:  []string{windowsShell, "/c", "type", srcFilePath},
 		}, nil
 	case LinuxOS:
 		mountPath := path.Join("/host", baseDir)
@@ -215,12 +245,27 @@ func getDownloadCmd(node *corev1.Node, hostPath, fileName, hostPathBaseDir strin
 			ContainerImage:   "mcr.microsoft.com/azurelinux/busybox:1.36",
 			SrcFilePath:      srcFilePath,
 			MountPath:        mountPath,
-			KeepAliveCommand: []string{"sh", "-c", "echo 'Download pod ready'; sleep 3600"},
+			KeepAliveCommand: []string{"sh", "-c", fmt.Sprintf("echo 'Download pod ready'; sleep %d", downloadPodMaxLifetimeSeconds)},
 			FileCheckCommand: []string{"sh", "-c", linuxFileCheckScript, "sh", srcFilePath},
 			FileReadCommand:  []string{"cat", srcFilePath},
+			SecurityContext:  linuxDownloadSecurityContext(),
 		}, nil
 	default:
 		return nil, ErrUnsupportedNodeOS
+	}
+}
+
+// linuxDownloadSecurityContext only allows what the download needs: reading files from the read-only host mount.
+func linuxDownloadSecurityContext() *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		RunAsNonRoot:             ptr.To(true),
+		RunAsUser:                ptr.To[int64](downloadPodNonRootUser),
+		RunAsGroup:               ptr.To[int64](downloadPodNonRootUser),
+		AllowPrivilegeEscalation: ptr.To(false),
+		Privileged:               ptr.To(false),
+		ReadOnlyRootFilesystem:   ptr.To(true),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 	}
 }
 
@@ -291,8 +336,13 @@ func downloadFromCluster(ctx context.Context, config *rest.Config, namespace str
 	if err != nil {
 		return fmt.Errorf("failed to initialize k8s client: %w", err)
 	}
+	return downloadCaptureFiles(ctx, kubeClient, config, namespace)
+}
 
-	downloadService := NewDownloadService(kubeClient, config, namespace, opts.hostPathBaseDir)
+// downloadCaptureFiles downloads the files of the capture captureName into outputPath/captureName. After an interrupt,
+// it fails without downloading another file; the files it has already written are complete, so they're kept.
+func downloadCaptureFiles(ctx context.Context, kubeClient kubernetes.Interface, config *rest.Config, namespace string) error {
+	downloadService := newDownloadService(kubeClient, config, namespace, opts.hostPathBaseDir)
 
 	pods, err := getCapturePods(ctx, kubeClient, captureName, namespace)
 	if err != nil {
@@ -324,6 +374,11 @@ func downloadFromCluster(ctx context.Context, config *rest.Config, namespace str
 		if err != nil {
 			return err
 		}
+		// Checked after each file, so an interrupt after the last one was read (e.g. while its pod is deleted) still
+		// fails the command.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("download interrupted: %w", ctxErr)
+		}
 	}
 
 	return nil
@@ -339,13 +394,52 @@ func (ds *DownloadService) DownloadFile(ctx context.Context, nodeName, hostPath,
 	outputFile := filepath.Join(outputPath, captureName, fileName+".tar.gz")
 	fmt.Printf("Bytes retrieved: %d\n", len(content))
 
-	err = os.WriteFile(outputFile, content, 0o600)
+	err = replaceFile(outputFile, content)
 	if err != nil {
 		return errors.Join(ErrWriteFileToHost, err)
 	}
 
 	fmt.Printf("File written to: %s\n", outputFile)
 	return nil
+}
+
+// partialFileSuffix ends the name of a file that's still being written: a file only gets its final name once it's
+// complete. If the CLI is killed while writing (e.g. by a second Ctrl+C), the .partial file is left behind.
+const partialFileSuffix = ".partial"
+
+// replaceFile writes data to a .partial file next to name, then renames it to name, replacing any file there. name
+// never holds a truncated file: it keeps its previous content until data is completely written.
+func replaceFile(name string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(name), filepath.Base(name)+".*"+partialFileSuffix)
+	if err != nil {
+		return err //nolint:wrapcheck // the caller adds the context
+	}
+	_, err = tmp.Write(data)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), name)
+	}
+	if err != nil {
+		if removeErr := os.Remove(tmp.Name()); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			retinacmd.Logger.Warn("Failed to remove incomplete file", zap.String("path", tmp.Name()), zap.Error(removeErr))
+		}
+		return err //nolint:wrapcheck // the caller adds the context
+	}
+	return nil
+}
+
+// errIfExists returns an fs.ErrExist error if a file named name exists.
+func errIfExists(name string) error {
+	_, err := os.Lstat(name)
+	if err == nil {
+		return &fs.PathError{Op: "create", Path: name, Err: fs.ErrExist}
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err //nolint:wrapcheck // the caller adds the context
 }
 
 // DownloadFileContent downloads a capture file from a specific node and returns the content
@@ -365,14 +459,13 @@ func (ds *DownloadService) DownloadFileContent(ctx context.Context, nodeName, ho
 	if err != nil {
 		return nil, err
 	}
+	// Registered as soon as the pod exists, so it's deleted whatever fails next, including the readiness wait.
+	defer ds.deleteDownloadPod(ctx, downloadPod.Name)
 
-	// Ensure cleanup
-	defer func() {
-		cleanupErr := ds.kubeClient.CoreV1().Pods(ds.namespace).Delete(ctx, downloadPod.Name, metav1.DeleteOptions{})
-		if cleanupErr != nil {
-			retinacmd.Logger.Warn("Failed to clean up debug pod", zap.String("name", downloadPod.Name), zap.Error(cleanupErr))
-		}
-	}()
+	downloadPod, err = ds.waitForPodReady(ctx, downloadPod.Name)
+	if err != nil {
+		return nil, err
+	}
 
 	fileExists, err := ds.verifyFileExists(ctx, downloadPod, downloadCmd)
 	if err != nil || !fileExists {
@@ -390,7 +483,9 @@ func (ds *DownloadService) DownloadFileContent(ctx context.Context, nodeName, ho
 
 func getCapturePods(ctx context.Context, kubeClient kubernetes.Interface, captureName, namespace string) (*corev1.PodList, error) {
 	pods, err := kubeClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: captureLabels.CaptureNameLabel + "=" + captureName,
+		// Download pods have the capture-name label too, and one can be left over (e.g. after the CLI was killed):
+		// they're excluded. "!=" also matches capture pods without the app label.
+		LabelSelector: captureLabels.CaptureNameLabel + "=" + captureName + "," + captureLabels.AppLabel + "!=" + captureConstants.DownloadAppname,
 	})
 	if err != nil {
 		return &corev1.PodList{}, errors.Join(ErrObtainPodList, err)
@@ -404,7 +499,7 @@ func getCapturePods(ctx context.Context, kubeClient kubernetes.Interface, captur
 
 // executeFileDownload downloads the file content from the pod
 func (ds *DownloadService) executeFileDownload(ctx context.Context, pod *corev1.Pod, downloadCmd *DownloadCmd) ([]byte, error) {
-	content, err := ds.createDownloadExec(ctx, pod, downloadCmd.FileReadCommand)
+	content, err := ds.execInPod(ctx, pod, downloadCmd.FileReadCommand)
 	if err != nil {
 		return nil, errors.Join(ErrExecFileDownload, err)
 	}
@@ -419,20 +514,27 @@ func (ds *DownloadService) executeFileDownload(ctx context.Context, pod *corev1.
 // createDownloadPod creates a pod for downloading files from the host
 func (ds *DownloadService) createDownloadPod(ctx context.Context, nodeName, captureName string, downloadCmd *DownloadCmd) (*corev1.Pod, error) {
 	podName := captureName + "-download-" + rand.String(5)
+	// Identifies this create, so a cleanup after an unknown outcome only deletes the pod it created.
+	createID := string(uuid.NewUUID())
 
 	podSpec := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      podName,
-			Namespace: ds.namespace,
-			Labels:    captureUtils.GetDownloadLabelsFromCaptureName(captureName),
+			Name:        podName,
+			Namespace:   ds.namespace,
+			Labels:      captureUtils.GetDownloadLabelsFromCaptureName(captureName),
+			Annotations: map[string]string{downloadCreateIDAnnotationKey: createID},
 		},
 		Spec: corev1.PodSpec{
-			NodeName: nodeName,
+			NodeName:                      nodeName,
+			ActiveDeadlineSeconds:         ptr.To[int64](downloadPodMaxLifetimeSeconds),
+			TerminationGracePeriodSeconds: ptr.To[int64](0),
+			AutomountServiceAccountToken:  ptr.To(false),
 			Containers: []corev1.Container{
 				{
-					Name:    captureConstants.DownloadContainerName,
-					Image:   downloadCmd.ContainerImage,
-					Command: downloadCmd.KeepAliveCommand,
+					Name:            captureConstants.DownloadContainerName,
+					Image:           downloadCmd.ContainerImage,
+					Command:         downloadCmd.KeepAliveCommand,
+					SecurityContext: downloadCmd.SecurityContext,
 					VolumeMounts: []corev1.VolumeMount{
 						{
 							Name:      "host-mount",
@@ -449,6 +551,8 @@ func (ds *DownloadService) createDownloadPod(ctx context.Context, nodeName, capt
 					VolumeSource: corev1.VolumeSource{
 						HostPath: &corev1.HostPathVolumeSource{
 							Path: downloadCmd.HostPath,
+							// Must already exist: nothing is created on the node.
+							Type: ptr.To(corev1.HostPathDirectory),
 						},
 					},
 				},
@@ -457,12 +561,112 @@ func (ds *DownloadService) createDownloadPod(ctx context.Context, nodeName, capt
 	}
 
 	fmt.Printf("Creating download pod: %s\n", podName)
-	_, err := ds.kubeClient.CoreV1().Pods(ds.namespace).Create(ctx, podSpec, metav1.CreateOptions{})
+	pod, err := ds.kubeClient.CoreV1().Pods(ds.namespace).Create(ctx, podSpec, metav1.CreateOptions{})
 	if err != nil {
+		if createOutcomeUnknown(ctx, err) {
+			// The API server may have created the pod, or may still create it.
+			ds.deleteAfterUnknownCreate(ctx, podName, createID)
+		}
 		return nil, errors.Join(ErrCreateDownloadPod, err)
 	}
+	return pod, nil
+}
 
-	return ds.waitForPodReady(ctx, podName)
+// createOutcomeUnknown reports whether a failed create may still have created the object: the request was interrupted,
+// timed out or failed with a server error, rather than rejected. A name conflict is included: client-go resends a
+// create after a 429 or 5xx with Retry-After, so an earlier attempt of the same create may have stored the pod.
+func createOutcomeUnknown(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || apierrors.IsAlreadyExists(err) {
+		return true
+	}
+	var status apierrors.APIStatus
+	if errors.As(err, &status) {
+		// Timeouts and 5xx responses (which may come from a proxy after the API server stored the pod) leave the outcome
+		// open, as does a 429: it may answer a resend of a create that was stored. Other answers are rejections.
+		return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsTooManyRequests(err) ||
+			status.Status().Code >= http.StatusInternalServerError
+	}
+	// No answer from the API server (EOF, connection reset, client timeout, ...).
+	return true
+}
+
+var (
+	// unknownCreateRetryWindow and unknownCreateRetryInterval bound how long a delete is retried after a create whose
+	// outcome is unknown: the API server can still store the pod after the first delete found nothing. A pod that
+	// appears later still stops at its deadline. Variables so tests can shorten them.
+	unknownCreateRetryWindow   = 5 * time.Second
+	unknownCreateRetryInterval = 500 * time.Millisecond
+)
+
+// deleteAfterUnknownCreate deletes the pod a create may or may not have stored, retrying while it isn't found in case
+// the create is still being processed. A pod with the same name but another create ID isn't ours: it's left alone.
+func (ds *DownloadService) deleteAfterUnknownCreate(ctx context.Context, podName, createID string) {
+	deadline := time.Now().Add(unknownCreateRetryWindow)
+	for {
+		uid, err := ds.podUIDIfCreatedBy(ctx, podName, createID)
+		if err == nil && uid == "" {
+			return
+		}
+		if err == nil {
+			// The UID precondition ensures the pod that's deleted is the one that was checked.
+			err = ds.deletePod(ctx, podName, uid)
+		}
+		if !apierrors.IsNotFound(err) {
+			if err != nil {
+				ds.warnDeleteFailed(podName, err)
+			}
+			return
+		}
+		if time.Now().Add(unknownCreateRetryInterval).After(deadline) {
+			return
+		}
+		time.Sleep(unknownCreateRetryInterval)
+	}
+}
+
+// podUIDIfCreatedBy returns the UID of the pod if it has the given create ID, or "" if it has another.
+func (ds *DownloadService) podUIDIfCreatedBy(ctx context.Context, podName, createID string) (types.UID, error) {
+	getCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), downloadPodDeleteTimeout)
+	defer cancel()
+	pod, err := ds.kubeClient.CoreV1().Pods(ds.namespace).Get(getCtx, podName, metav1.GetOptions{})
+	if err != nil {
+		// Wrapped with %w, so callers can still check apierrors.IsNotFound.
+		return "", fmt.Errorf("getting download pod %s/%s: %w", ds.namespace, podName, err)
+	}
+	if pod.Annotations[downloadCreateIDAnnotationKey] != createID {
+		return "", nil
+	}
+	return pod.UID, nil
+}
+
+// deleteDownloadPod deletes a download pod. It uses its own context, detached from ctx, so the pod is still deleted
+// when ctx was cancelled (e.g. Ctrl+C) or its deadline passed. The grace period is 1 s, not 0: 0 removes the pod
+// from the API right away while its container may still be running on the node.
+func (ds *DownloadService) deleteDownloadPod(ctx context.Context, podName string) {
+	if err := ds.deletePod(ctx, podName, ""); err != nil && !apierrors.IsNotFound(err) {
+		ds.warnDeleteFailed(podName, err)
+	}
+}
+
+// deletePod deletes a download pod with a context detached from ctx and a bounded timeout. If uid isn't empty, only
+// the pod with that UID is deleted.
+func (ds *DownloadService) deletePod(ctx context.Context, podName string, uid types.UID) error {
+	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), downloadPodDeleteTimeout)
+	defer cancel()
+	deleteOpts := metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](1)}
+	if uid != "" {
+		deleteOpts.Preconditions = metav1.NewUIDPreconditions(string(uid))
+	}
+	if err := ds.kubeClient.CoreV1().Pods(ds.namespace).Delete(deleteCtx, podName, deleteOpts); err != nil {
+		// Wrapped with %w, so callers can still check apierrors.IsNotFound.
+		return fmt.Errorf("deleting download pod %s/%s: %w", ds.namespace, podName, err)
+	}
+	return nil
+}
+
+func (ds *DownloadService) warnDeleteFailed(podName string, err error) {
+	retinacmd.Logger.Warn("Failed to delete download pod; it stops at its deadline but must then be deleted manually",
+		zap.String("namespace", ds.namespace), zap.String("name", podName), zap.Error(err))
 }
 
 // waitForPodReady waits for the pod to be in running state
@@ -473,6 +677,8 @@ func (ds *DownloadService) waitForPodReady(ctx context.Context, podName string) 
 
 	for {
 		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for download pod to become ready: %w", ctx.Err())
 		case <-timeout:
 			return nil, fmt.Errorf("timeout waiting for download pod to become ready: %w", ErrFailedToCreateDownloadPod)
 		case <-ticker.C:
@@ -495,7 +701,10 @@ func (ds *DownloadService) verifyFileExists(ctx context.Context, pod *corev1.Pod
 	maxAttempts := 3
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		checkOutput, err := ds.createDownloadExec(ctx, pod, downloadCmd.FileCheckCommand)
+		checkOutput, err := ds.execInPod(ctx, pod, downloadCmd.FileCheckCommand)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, fmt.Errorf("checking %s: %w", downloadCmd.SrcFilePath, ctxErr)
+		}
 		if err != nil {
 			if attempt == maxAttempts {
 				return false, fmt.Errorf("failed to check file existence after %d attempts: %w", attempt, err)
@@ -504,12 +713,20 @@ func (ds *DownloadService) verifyFileExists(ctx context.Context, pod *corev1.Pod
 			return true, nil
 		}
 
-		// no retry follows the final attempt, so don't sleep before returning below
+		// no retry follows the final attempt, so don't wait before returning below
 		if attempt < maxAttempts {
-			time.Sleep(time.Duration(attempt*2) * time.Second)
+			select {
+			case <-ctx.Done():
+				return false, fmt.Errorf("checking %s: %w", downloadCmd.SrcFilePath, ctx.Err())
+			case <-time.After(time.Duration(attempt*2) * time.Second):
+			}
 		}
 	}
 
+	if downloadCmd.SecurityContext != nil && downloadCmd.SecurityContext.RunAsUser != nil {
+		return false, fmt.Errorf("%s: %w (the download pod runs as user %d: the file and its directories must be readable by other users)",
+			downloadCmd.SrcFilePath, ErrFileNotAccessible, *downloadCmd.SecurityContext.RunAsUser)
+	}
 	return false, fmt.Errorf("%s: %w", downloadCmd.SrcFilePath, ErrFileNotAccessible)
 }
 
@@ -545,7 +762,10 @@ func (ds *DownloadService) createDownloadExec(ctx context.Context, pod *corev1.P
 	return outBuf.String(), nil
 }
 
-func downloadFromBlob() error {
+// downloadFromBlob downloads the blobs whose names start with the capture name. The blob storage client can't take a
+// context, so its requests run with runUntilInterrupted. After an interrupt, it fails without downloading another
+// blob; the files it has already written are complete, so they're kept.
+func downloadFromBlob(ctx context.Context) error {
 	// The SAS URL carries a credential, so it's never printed, and errors that may contain it are redacted.
 	u, err := url.Parse(blobURL)
 	if err != nil {
@@ -565,22 +785,41 @@ func downloadFromBlob() error {
 		b.Sender = blobStorageSender
 	}
 
-	blobService := b.GetBlobService()
 	containerPath := strings.TrimLeft(u.Path, "/")
 	splitPath := strings.SplitN(containerPath, "/", 2)
 	containerName := splitPath[0]
+	blobService := b.GetBlobService()
+	container := blobService.GetContainerReference(containerName)
 
-	params := storage.ListBlobsParameters{Prefix: *opts.Name}
-	blobList, err := blobService.GetContainerReference(containerName).ListBlobs(params)
-	if err != nil {
+	// failed reports a failed request: its error may contain the SAS URL, so it's redacted. After an interrupt, the
+	// interrupt is reported instead.
+	failed := func(msg string, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("download interrupted: %w", ctxErr)
+		}
 		err = captureUtils.RedactURLQueriesInError(err)
 		retinacmd.Logger.Error("err: ", zap.Error(err))
-		return fmt.Errorf("failed to list blobstore: %w", err)
+		return fmt.Errorf("%s: %w", msg, err)
+	}
+
+	params := storage.ListBlobsParameters{Prefix: *opts.Name}
+	blobList, err := runUntilInterrupted(ctx, func() (storage.BlobListResponse, error) { return container.ListBlobs(params) })
+	if err != nil {
+		return failed("failed to list blobstore", err)
 	}
 
 	if len(blobList.Blobs) == 0 {
 		retinacmd.Logger.Error("err: ", zap.Error(err))
 		return fmt.Errorf("%w: %s", ErrNoBlobsFound, *opts.Name)
+	}
+
+	// Each blob is written to <output>/<blob name>, so a name such as "../x" would write outside the output directory,
+	// and "." (which filepath.IsLocal accepts) would be the output directory itself. Retina uploads captures under plain
+	// file names; any other name is rejected before anything is downloaded.
+	for i := range blobList.Blobs {
+		if name := blobList.Blobs[i].Name; name == "." || !filepath.IsLocal(name) || strings.ContainsAny(name, `/\`) {
+			return fmt.Errorf("%w: %q", errUnsafeBlobName, name)
+		}
 	}
 
 	err = os.MkdirAll(outputPath, 0o775)
@@ -589,31 +828,36 @@ func downloadFromBlob() error {
 	}
 
 	for i := range blobList.Blobs {
-		blob := blobList.Blobs[i]
-		blobRef := blobService.GetContainerReference(containerName).GetBlobReference(blob.Name)
-		readCloser, err := blobRef.Get(&storage.GetBlobOptions{})
+		blobName := blobList.Blobs[i].Name
+		blobRef := container.GetBlobReference(blobName)
+		readCloser, err := runUntilInterrupted(ctx, func() (io.ReadCloser, error) { return blobRef.Get(&storage.GetBlobOptions{}) })
 		if err != nil {
-			err = captureUtils.RedactURLQueriesInError(err)
-			retinacmd.Logger.Error("err: ", zap.Error(err))
-			return fmt.Errorf("failed to read from blobstore: %w", err)
+			return failed("failed to read from blobstore", err)
 		}
 
-		blobData, err := io.ReadAll(readCloser)
-		readCloser.Close()
+		blobData, err := runUntilInterrupted(ctx, func() ([]byte, error) {
+			defer readCloser.Close()
+			return io.ReadAll(readCloser)
+		})
 		if err != nil {
-			err = captureUtils.RedactURLQueriesInError(err)
-			retinacmd.Logger.Error("err: ", zap.Error(err))
-			return fmt.Errorf("failed to obtain blob from blobstore: %w", err)
+			return failed("failed to obtain blob from blobstore", err)
 		}
 
-		outputFile := filepath.Join(outputPath, blob.Name)
-		err = os.WriteFile(outputFile, blobData, 0o600)
+		// Written here rather than by the requests above: after an interrupt, the CLI exits without waiting for them,
+		// which must not cut a write short.
+		outputFile := filepath.Join(outputPath, blobName)
+		err = replaceFile(outputFile, blobData)
 		if err != nil {
 			retinacmd.Logger.Error("err: ", zap.Error(err))
 			return fmt.Errorf("failed to write file: %w", err)
 		}
 
 		fmt.Println("Downloaded: ", outputFile)
+
+		// Checked after each file, so an interrupt after the last blob was read still fails the command.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("download interrupted: %w", ctxErr)
+		}
 	}
 	return nil
 }
@@ -687,31 +931,58 @@ func downloadAllCaptures(ctx context.Context, config *rest.Config, namespace str
 	finalArchivePath := filepath.Join(outputPath, fmt.Sprintf("all-captures-%s.tar.gz", timestamp))
 
 	fmt.Printf("Creating final archive: %s\n", finalArchivePath)
-	err = createStreamingTarGzArchive(ctx, finalArchivePath, captureToJobs, kubeClient, config)
+	saved, err := createStreamingTarGzArchive(ctx, finalArchivePath, captureToJobs, kubeClient, config)
 	if err != nil {
 		return fmt.Errorf("failed to create final archive: %w", err)
 	}
 
-	fmt.Printf("Successfully created archive: %s\n", finalArchivePath)
+	if saved {
+		fmt.Printf("Successfully created archive: %s\n", finalArchivePath)
+	}
 	return nil
 }
 
-// createStreamingTarGzArchive creates a tar.gz archive by streaming files one at a time to avoid memory issues
-func createStreamingTarGzArchive(ctx context.Context, outputPath string, captureToJobs map[Key][]batchv1.Job, kubeClient kubernetes.Interface, config *rest.Config) error {
-	// Create the output file
-	outFile, err := os.Create(outputPath)
-	if err != nil {
-		return fmt.Errorf("failed to create archive file: %w", err)
+// createStreamingTarGzArchive creates a tar.gz archive by streaming files one at a time to avoid memory issues, and
+// reports whether it saved one: it doesn't when no file could be downloaded. The archive is written to outputPath +
+// ".partial" and only renamed to outputPath once it's complete, so a partial archive can't be mistaken for a complete
+// one, even if the CLI is killed. On error (including an interrupt), the .partial file is removed.
+func createStreamingTarGzArchive(ctx context.Context, outputPath string, captureToJobs map[Key][]batchv1.Job, kubeClient kubernetes.Interface, config *rest.Config) (saved bool, retErr error) {
+	// Checked first so nothing is downloaded for an archive that can't be saved; checked again before the rename.
+	if err := errIfExists(outputPath); err != nil {
+		return false, fmt.Errorf("failed to create archive file: %w", err)
 	}
-	defer outFile.Close()
+	partialPath := outputPath + partialFileSuffix
+	outFile, err := createArchiveFile(partialPath)
+	if err != nil {
+		return false, fmt.Errorf("failed to create archive file: %w", err)
+	}
+	// discard is set when there's nothing to keep (no file was added).
+	discard := false
+	// Registered first, so it runs last: after the archive is finalized and closed below.
+	defer func() {
+		// An interrupt after the last check in the loop (e.g. while the last file is written) still fails the command.
+		if ctxErr := ctx.Err(); retErr == nil && ctxErr != nil {
+			retErr = fmt.Errorf("download interrupted: %w", ctxErr)
+		}
+		if retErr == nil && !discard {
+			retErr = publishArchive(partialPath, outputPath)
+		}
+		if saved = retErr == nil && !discard; saved {
+			return
+		}
+		if removeErr := os.Remove(partialPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			retinacmd.Logger.Warn("Failed to remove incomplete archive", zap.String("path", partialPath), zap.Error(removeErr))
+		}
+	}()
 
-	// Create gzip writer
 	gzipWriter := gzip.NewWriter(outFile)
-	defer gzipWriter.Close()
-
-	// Create tar writer
 	tarWriter := tar.NewWriter(gzipWriter)
-	defer tarWriter.Close()
+	defer func() {
+		// Closing writes the end of the archive; if that fails (e.g. disk full), the archive is incomplete.
+		if closeErr := finalizeArchive(tarWriter, gzipWriter, outFile); closeErr != nil && retErr == nil && !discard {
+			retErr = fmt.Errorf("failed to finalize archive %s: %w", outputPath, closeErr)
+		}
+	}()
 
 	// We'll create download services per namespace as needed
 	downloadServices := make(map[string]*DownloadService)
@@ -719,6 +990,9 @@ func createStreamingTarGzArchive(ctx context.Context, outputPath string, capture
 
 	// Process each capture and stream files directly to archive
 	for captureKey := range captureToJobs {
+		if err := ctx.Err(); err != nil {
+			return false, fmt.Errorf("download interrupted: %w", err)
+		}
 		currentCaptureName := captureKey.Name
 		currentNamespace := captureKey.Namespace
 		fmt.Printf("Processing capture: %s in namespace: %s\n", currentCaptureName, currentNamespace)
@@ -726,13 +1000,17 @@ func createStreamingTarGzArchive(ctx context.Context, outputPath string, capture
 		// Get or create download service for this namespace
 		downloadService, exists := downloadServices[currentNamespace]
 		if !exists {
-			downloadService = NewDownloadService(kubeClient, config, currentNamespace, opts.hostPathBaseDir)
+			downloadService = newDownloadService(kubeClient, config, currentNamespace, opts.hostPathBaseDir)
 			downloadServices[currentNamespace] = downloadService
 		}
 
 		// Get pods for this capture and download files
 		pods, podsErr := getCapturePods(ctx, kubeClient, currentCaptureName, currentNamespace)
 		if podsErr != nil {
+			// Checked here too: for the last capture, no next iteration would notice the interrupt.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, fmt.Errorf("download interrupted: %w", ctxErr)
+			}
 			fmt.Printf("Warning: Failed to get pods for capture %s in namespace %s: %v\n", currentCaptureName, currentNamespace, podsErr)
 			continue
 		}
@@ -758,19 +1036,24 @@ func createStreamingTarGzArchive(ctx context.Context, outputPath string, capture
 
 			// Download file content (this is still done in memory per file, but not all files at once)
 			content, err := downloadService.DownloadFileContent(ctx, nodeName, hostPath, fileName, currentCaptureName)
+			// After an interrupt, stop instead of warning about and skipping every remaining file.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, fmt.Errorf("download interrupted: %w", ctxErr)
+			}
 			if err != nil {
 				fmt.Printf("Warning: Failed to download file from pod %s: %v\n", pod.Name, err)
 				continue
 			}
 
-			// Determine archive path based on whether we're using all namespaces
+			// Determine archive path based on whether we're using all namespaces. Tar entry names always use "/", so
+			// path.Join, not filepath.Join (which uses a backslash on Windows).
 			var archivePath string
 			if downloadAllNamespaces {
 				// Include namespace in path: namespace/captureName/fileName.tar.gz
-				archivePath = filepath.Join(currentNamespace, currentCaptureName, fileName+".tar.gz")
+				archivePath = path.Join(currentNamespace, currentCaptureName, fileName+".tar.gz")
 			} else {
 				// Original path: captureName/fileName.tar.gz
-				archivePath = filepath.Join(currentCaptureName, fileName+".tar.gz")
+				archivePath = path.Join(currentCaptureName, fileName+".tar.gz")
 			}
 
 			// Stream file directly to archive
@@ -782,12 +1065,12 @@ func createStreamingTarGzArchive(ctx context.Context, outputPath string, capture
 
 			// Write header
 			if err := tarWriter.WriteHeader(header); err != nil {
-				return fmt.Errorf("failed to write header for %s: %w", archivePath, err)
+				return false, fmt.Errorf("failed to write header for %s: %w", archivePath, err)
 			}
 
 			// Write content
 			if _, err := tarWriter.Write(content); err != nil {
-				return fmt.Errorf("failed to write content for %s: %w", archivePath, err)
+				return false, fmt.Errorf("failed to write content for %s: %w", archivePath, err)
 			}
 
 			fileCount++
@@ -796,15 +1079,76 @@ func createStreamingTarGzArchive(ctx context.Context, outputPath string, capture
 	}
 
 	if fileCount == 0 {
-		// Remove the empty archive file
-		outFile.Close()
-		os.Remove(outputPath)
+		// The empty archive is removed once it's closed.
+		discard = true
 		fmt.Println("No capture files were successfully downloaded")
-		return nil
+		return false, nil
 	}
 
 	fmt.Printf("Successfully added %d files to archive\n", fileCount)
+	// Only saved if the archive is finalized and renamed: the deferred functions above set the final result.
+	return true, nil
+}
+
+var (
+	// newDownloadService is NewDownloadService; a variable so tests can give the downloads a fake pod exec.
+	newDownloadService = NewDownloadService
+	// createArchiveFile creates the "download --all" archive's .partial file; a variable so tests can make writing it
+	// fail. It fails if the file exists (e.g. another run in the same second), so a run only ever removes its own file.
+	createArchiveFile = func(path string) (io.WriteCloser, error) {
+		return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	}
+)
+
+// publishArchive renames the complete archive at partialPath to archivePath, unless a file already has that name. The
+// check and the rename aren't atomic, but no other run can create the archive in between: only this rename gives it
+// its name, and only the run that created partialPath (exclusively) renames it.
+func publishArchive(partialPath, archivePath string) error {
+	err := errIfExists(archivePath)
+	if err == nil {
+		err = os.Rename(partialPath, archivePath)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to save archive %s: %w", archivePath, err)
+	}
 	return nil
+}
+
+// finalizeArchive closes the tar writer, the gzip writer and the file, in that order (each flushes into the next),
+// and returns every error.
+func finalizeArchive(tarWriter, gzipWriter, file io.Closer) error {
+	return errors.Join(tarWriter.Close(), gzipWriter.Close(), file.Close())
+}
+
+// runUntilInterrupted runs fn and returns its result, or returns as soon as ctx is cancelled. It's for work that can't
+// take a context, such as the legacy blob storage client's requests: after an interrupt, fn keeps running in the
+// background until the CLI exits right after, and its result is dropped. So fn must not write files; the caller does
+// that once fn has returned.
+func runUntilInterrupted[T any](ctx context.Context, fn func() (T, error)) (T, error) {
+	type result struct {
+		value T
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		value, err := fn()
+		done <- result{value: value, err: err}
+	}()
+	select {
+	case r := <-done:
+		return r.value, r.err
+	case <-ctx.Done():
+		var zero T
+		return zero, fmt.Errorf("download interrupted: %w", ctx.Err())
+	}
+}
+
+// interruptibleContext returns a context cancelled by Ctrl+C (SIGINT) or SIGTERM, so the deferred download pod
+// cleanup still runs. After the first signal, the default handling is restored so a second Ctrl+C exits right away.
+func interruptibleContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, cancel)
+	return ctx, cancel
 }
 
 func NewDownloadSubCommand() *cobra.Command {
@@ -820,7 +1164,7 @@ func NewDownloadSubCommand() *cobra.Command {
 				return fmt.Errorf("failed to compose k8s rest config: %w", err)
 			}
 
-			ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+			ctx, cancel := interruptibleContext(context.Background())
 			defer cancel()
 
 			captureNamespace := *opts.Namespace
@@ -845,7 +1189,7 @@ func NewDownloadSubCommand() *cobra.Command {
 			}
 
 			if blobURL != "" {
-				err = downloadFromBlob()
+				err = downloadFromBlob(ctx)
 				if err != nil {
 					return err
 				}

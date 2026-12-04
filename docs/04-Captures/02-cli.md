@@ -519,6 +519,12 @@ kubectl retina capture download --all --all-namespaces
 
 By default, files are downloaded to the current directory.
 
+Each file is first written under a temporary name ending in `.partial`, and only gets its final name once it's complete. So a download never leaves a truncated file, and it only replaces an existing file with a complete one; `--all` never replaces an existing archive. An interrupted download (for example with Ctrl+C) exits with an error. The files completed before the interrupt are kept, but `--all` doesn't keep its archive. If the CLI is killed before it can clean up, for example by a second Ctrl+C, a `.partial` file can be left in the output location; you can delete it.
+
+To read a capture file, the command creates a temporary pod on the node where the file is. The pod mounts the host path base directory read-only and, on Linux nodes, runs as a non-root user with no added privileges. It's deleted once the file is read, or as soon as the download fails or is interrupted (for example with Ctrl+C). If the CLI exits before it can delete the pod, the pod stops on its own after 30 minutes. Its `Failed` pod object then stays in the capture's namespace until you delete it, for example with `kubectl delete pods -n <namespace> -l retina.sh/app=download --field-selector=status.phase=Failed`.
+
+Because the pod runs as user 65534 on Linux nodes, the capture file, and every directory from the host path base directory down to it, must be readable by other users. The files and directories Retina creates are. If you created the base directory yourself, check its permissions (for example, `chmod 755`).
+
 #### Download from Blob Storage
 
 Download capture files from Azure Blob Storage using a Blob URL (requires Read/List permissions):
@@ -526,6 +532,8 @@ Download capture files from Azure Blob Storage using a Blob URL (requires Read/L
 ```sh
 kubectl retina capture download --blob-url "<blob-url>"
 ```
+
+Each blob is saved in the output location under its own name, so only blobs at the top level of the container can be downloaded, as Retina uploads them. If a matching blob's name contains `/` or `\`, or is `.` or `..`, the command fails before downloading anything. When the CLI runs on Windows, names that contain `:` or are reserved device names, such as `NUL`, are rejected too.
 
 #### Download Output Structure
 
