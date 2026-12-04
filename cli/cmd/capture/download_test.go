@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -282,9 +283,41 @@ func countDownloadPodCreates(kubeClient *fake.Clientset) int {
 	return n
 }
 
+// useKubeClient makes the cluster downloads use kubeClient instead of a client of a real cluster.
+func useKubeClient(t *testing.T, kubeClient kubernetes.Interface) {
+	t.Helper()
+	original := newKubeClient
+	newKubeClient = func(*rest.Config) (kubernetes.Interface, error) { return kubeClient, nil }
+	t.Cleanup(func() { newKubeClient = original })
+}
+
+// If no client can be built from the kubeconfig (here, its CA file is missing), the cluster downloads fail before
+// they start.
+func TestClusterDownloadsFailWithAnUnusableKubeconfig(t *testing.T) {
+	originalOutputPath := outputPath
+	outputPath = t.TempDir()
+	t.Cleanup(func() { outputPath = originalOutputPath })
+	config := &rest.Config{
+		Host:            "https://127.0.0.1:1",
+		TLSClientConfig: rest.TLSClientConfig{CAFile: filepath.Join(t.TempDir(), "missing-ca.crt")},
+	}
+
+	require.ErrorContains(t, downloadFromCluster(context.Background(), config, "ns"), "failed to initialize k8s client")
+	require.ErrorContains(t, downloadAllCaptures(context.Background(), config, "ns"), "failed to initialize k8s client")
+	entries, err := os.ReadDir(outputPath)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+
+	// Without the missing CA file, the client is built (without contacting the cluster).
+	config.TLSClientConfig = rest.TLSClientConfig{Insecure: true}
+	kubeClient, err := newKubeClient(config)
+	require.NoError(t, err)
+	require.NotNil(t, kubeClient)
+}
+
 // "download --name" replaces existing files with complete ones only. After an interrupt, it fails without downloading
 // another file and keeps the complete files it has written, even when the interrupt comes after the last file was read.
-func TestDownloadCaptureFiles(t *testing.T) {
+func TestDownloadByName(t *testing.T) {
 	originalBaseDir, originalCaptureName, originalOutputPath := opts.hostPathBaseDir, captureName, outputPath
 	t.Cleanup(func() {
 		opts.hostPathBaseDir, captureName, outputPath = originalBaseDir, originalCaptureName, originalOutputPath
@@ -303,7 +336,9 @@ func TestDownloadCaptureFiles(t *testing.T) {
 			objects = append(objects, NewLinuxNode(node), NewCapturePodsWithStatus(testCaptureName, "ns", node, corev1.PodSucceeded))
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "capture-"+node+".tar.gz"), []byte("old"), 0o600))
 		}
-		return fake.NewClientset(objects...), dir
+		kubeClient := fake.NewClientset(objects...)
+		useKubeClient(t, kubeClient)
+		return kubeClient, dir
 	}
 	requireFiles := func(t *testing.T, dir string, want func(node string) string) {
 		t.Helper()
@@ -322,7 +357,7 @@ func TestDownloadCaptureFiles(t *testing.T) {
 			return newContent(pod.Spec.NodeName), nil
 		})
 
-		require.NoError(t, downloadCaptureFiles(context.Background(), kubeClient, &rest.Config{}, "ns"))
+		require.NoError(t, downloadFromCluster(context.Background(), &rest.Config{}, "ns"))
 		requireFiles(t, dir, newContent)
 	})
 
@@ -335,7 +370,7 @@ func TestDownloadCaptureFiles(t *testing.T) {
 			return "", ctx.Err()
 		})
 
-		err := downloadCaptureFiles(ctx, kubeClient, &rest.Config{}, "ns")
+		err := downloadFromCluster(ctx, &rest.Config{}, "ns")
 		require.ErrorIs(t, err, context.Canceled)
 		require.Equal(t, 1, countDownloadPodCreates(kubeClient), "no other file may be downloaded")
 		requireFiles(t, dir, func(string) string { return "old" })
@@ -358,23 +393,74 @@ func TestDownloadCaptureFiles(t *testing.T) {
 			return false, nil, nil
 		})
 
-		err := downloadCaptureFiles(ctx, kubeClient, &rest.Config{}, "ns")
+		err := downloadFromCluster(ctx, &rest.Config{}, "ns")
 		require.ErrorIs(t, err, context.Canceled, "an interrupt must not be reported as success")
 		require.ErrorContains(t, err, "download interrupted")
 		requireFiles(t, dir, newContent)
 	})
 }
 
-// If a file can't be put in place, replaceFile fails and removes its .partial file.
+// If a file can't be written, flushed to disk or put in place, replaceFile fails, says which, keeps the previous file and
+// leaves no .partial file behind. A file is flushed to disk before it gets its name.
 func TestReplaceFile(t *testing.T) {
-	dir := t.TempDir()
-	// The rename fails: a directory has the file's name.
-	taken := filepath.Join(dir, "capture.tar.gz")
-	require.NoError(t, os.Mkdir(taken, 0o700))
+	t.Run("the temporary file can't be created", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing")
 
-	require.Error(t, replaceFile(taken, []byte("capture-bytes")))
-	require.DirExists(t, taken)
-	requireNoPartialFiles(t, dir)
+		err := replaceFile(filepath.Join(missing, "capture.tar.gz"), []byte("capture-bytes"))
+		require.ErrorIs(t, err, fs.ErrNotExist)
+		require.ErrorContains(t, err, "creating a temporary file for")
+		require.NoDirExists(t, missing)
+	})
+
+	t.Run("the file can't be put in place", func(t *testing.T) {
+		dir := t.TempDir()
+		// The rename fails: a directory has the file's name.
+		taken := filepath.Join(dir, "capture.tar.gz")
+		require.NoError(t, os.Mkdir(taken, 0o700))
+
+		err := replaceFile(taken, []byte("capture-bytes"))
+		require.ErrorContains(t, err, "saving "+taken)
+		require.DirExists(t, taken)
+		requireNoPartialFiles(t, dir)
+	})
+
+	t.Run("the file is flushed to disk before it gets its name", func(t *testing.T) {
+		name := filepath.Join(t.TempDir(), "capture.tar.gz")
+		require.NoError(t, os.WriteFile(name, []byte("old"), 0o600))
+		original := syncFile
+		var syncs int
+		syncFile = func(f *os.File) error {
+			syncs++
+			got, err := os.ReadFile(name)
+			require.NoError(t, err)
+			require.Equal(t, "old", string(got), "the file must be flushed before it gets its name")
+			return original(f)
+		}
+		t.Cleanup(func() { syncFile = original })
+
+		require.NoError(t, replaceFile(name, []byte("capture-bytes")))
+		require.Equal(t, 1, syncs)
+		got, err := os.ReadFile(name)
+		require.NoError(t, err)
+		require.Equal(t, "capture-bytes", string(got))
+	})
+
+	t.Run("the file can't be flushed to disk", func(t *testing.T) {
+		dir := t.TempDir()
+		name := filepath.Join(dir, "capture.tar.gz")
+		require.NoError(t, os.WriteFile(name, []byte("old"), 0o600))
+		original := syncFile
+		syncFile = func(*os.File) error { return errDiskFull }
+		t.Cleanup(func() { syncFile = original })
+
+		err := replaceFile(name, []byte("capture-bytes"))
+		require.ErrorIs(t, err, errDiskFull)
+		require.ErrorContains(t, err, "saving "+name)
+		got, readErr := os.ReadFile(name)
+		require.NoError(t, readErr)
+		require.Equal(t, "old", string(got), "the previous file is kept")
+		requireNoPartialFiles(t, dir)
+	})
 }
 
 func TestGetNodeOS(t *testing.T) {
@@ -1216,46 +1302,97 @@ func TestDownloadFromBlobReplacesFiles(t *testing.T) {
 	requireNoPartialFiles(t, dir)
 }
 
+// recordingBody is a blob body that records whether it was closed.
+type recordingBody struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (b *recordingBody) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
 // slowBody is a blob body like a slow download: a read calls onRead, then waits for release.
 type slowBody struct {
+	recordingBody
 	onRead  func()
 	release <-chan struct{}
-	data    io.Reader
 }
 
 func (b *slowBody) Read(p []byte) (int, error) {
 	b.onRead()
 	<-b.release
-	return b.data.Read(p) //nolint:wrapcheck // test
+	return b.recordingBody.Read(p) //nolint:wrapcheck // test
 }
 
-func (*slowBody) Close() error { return nil }
-
 // An interrupt while a blob is read ends the download right away. The CLI exits without waiting for the read, so the
-// read must never write the file, even once it finishes: an existing file is kept as it was.
+// read must never write the file, even once it finishes: an existing file is kept as it was. The response body is
+// still closed.
 func TestDownloadFromBlobInterruptedWhileReading(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	release := make(chan struct{})
 	releaseBody := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(releaseBody)
+	// Ctrl+C while the blob's content is downloaded.
+	body := &slowBody{recordingBody: recordingBody{Reader: strings.NewReader("new")}, onRead: cancel, release: release}
 	dir := setupBlobDownload(t, listingSender{getBlob: func(req *http.Request) (*http.Response, error) {
-		// Ctrl+C while the blob's content is downloaded.
-		return blobResponse(req, &slowBody{onRead: cancel, release: release, data: strings.NewReader("new")}), nil
+		return blobResponse(req, body), nil
 	}})
 	file := filepath.Join(dir, blobFileName)
 	require.NoError(t, os.WriteFile(file, []byte("old"), 0o600))
 
 	err := downloadFromBlob(ctx)
 	require.ErrorIs(t, err, context.Canceled)
-	require.ErrorContains(t, err, "download interrupted")
+	require.EqualError(t, err, "download interrupted: context canceled", "an interrupt isn't reported as a failed request")
 
 	releaseBody() // the abandoned read finishes
+	require.Eventually(t, body.closed.Load, time.Second, 10*time.Millisecond, "the abandoned read must close the body")
 	require.Never(t, func() bool {
 		got, readErr := os.ReadFile(file)
 		matches, globErr := filepath.Glob(filepath.Join(dir, "*"+partialFileSuffix))
 		return readErr != nil || string(got) != "old" || globErr != nil || len(matches) > 0
 	}, 200*time.Millisecond, 10*time.Millisecond, "the abandoned read wrote a file")
+}
+
+// The blob client can return a response body together with an error (here, for a malformed header): it's closed too.
+func TestDownloadFromBlobClosesABodyReturnedWithAnError(t *testing.T) {
+	body := &recordingBody{Reader: strings.NewReader("new")}
+	dir := setupBlobDownload(t, listingSender{getBlob: func(req *http.Request) (*http.Response, error) {
+		resp := blobResponse(req, body)
+		resp.Header.Set("x-ms-blob-sequence-number", "not-a-number")
+		return resp, nil
+	}})
+
+	err := downloadFromBlob(context.Background())
+	require.ErrorContains(t, err, "failed to read from blobstore")
+	require.True(t, body.closed.Load(), "the body must be closed")
+	entries, readErr := os.ReadDir(dir)
+	require.NoError(t, readErr)
+	require.Empty(t, entries)
+}
+
+// An interrupt while the last blob is written doesn't cut the write short, but the download still fails.
+func TestDownloadFromBlobInterruptedWhileWriting(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dir := setupBlobDownload(t, listingSender{getBlob: func(req *http.Request) (*http.Response, error) {
+		return blobResponse(req, io.NopCloser(strings.NewReader("new"))), nil
+	}})
+	original := saveFile
+	saveFile = func(name string, data []byte) error {
+		cancel() // Ctrl+C while the file is written
+		return original(name, data)
+	}
+	t.Cleanup(func() { saveFile = original })
+
+	err := downloadFromBlob(ctx)
+	require.EqualError(t, err, "download interrupted: context canceled")
+	got, readErr := os.ReadFile(filepath.Join(dir, blobFileName))
+	require.NoError(t, readErr)
+	require.Equal(t, "new", string(got), "the file is written completely")
+	requireNoPartialFiles(t, dir)
 }
 
 // Each blob is written to <output>/<blob name>, so a listed name that isn't a single path segment could write outside
@@ -1269,6 +1406,7 @@ func TestDownloadFromBlobRejectsUnsafeNames(t *testing.T) {
 		{name: "dot", blobName: "."},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			logs := observeLogs(t)
 			var requests int
 			dir := setupBlobDownload(t, listingSender{
 				names: []string{blobFileName, tt.blobName},
@@ -1284,6 +1422,9 @@ func TestDownloadFromBlobRejectsUnsafeNames(t *testing.T) {
 			entries, readErr := os.ReadDir(dir)
 			require.NoError(t, readErr)
 			require.Empty(t, entries)
+			warnings := logs.FilterMessage("Rejected unsafe blob name").All()
+			require.Len(t, warnings, 1, "a rejected name is logged, like a rejected pod annotation path")
+			require.Equal(t, tt.blobName, warnings[0].ContextMap()["name"])
 		})
 	}
 }
@@ -1396,8 +1537,16 @@ func TestVerifyFileExistsRetries(t *testing.T) {
 			name:            "not found, no user to report",
 			exec:            func(int) (string, error) { return "", nil },
 			wantAttempts:    3,
-			wantErr:         ErrFileNotAccessible,
-			wantErrContains: "/host/tmp/capture.tar.gz: ",
+			wantErr:         ErrFileNotFound,
+			wantErrContains: "/host/tmp/capture.tar.gz: file not found",
+		},
+		{
+			// Its permissions won't change, so it isn't checked again.
+			name:            "not readable, no user to report",
+			exec:            func(int) (string, error) { return fileNotReadableMarker + "\n", nil },
+			wantAttempts:    1,
+			wantErr:         ErrFileNotReadable,
+			wantErrContains: "/host/tmp/capture.tar.gz: file is not readable",
 		},
 	}
 	for _, tt := range tests {
@@ -1424,6 +1573,9 @@ func TestVerifyFileExistsRetries(t *testing.T) {
 			require.ErrorIs(t, err, tt.wantErr)
 			require.ErrorContains(t, err, tt.wantErrContains)
 			require.NotContains(t, err.Error(), "runs as user")
+			if slices.Contains([]error{ErrFileNotFound, ErrFileNotReadable}, tt.wantErr) {
+				require.ErrorIs(t, err, ErrFileNotAccessible, "either reason is still ErrFileNotAccessible")
+			}
 			// The waits between attempts are 2s and 4s; another 6s would mean it also waited after the last one.
 			require.Less(t, elapsed, 10*time.Second)
 		})
@@ -1573,14 +1725,26 @@ func TestDownloadFileContentAlwaysDeletesDownloadPod(t *testing.T) {
 			wantErr: context.Canceled,
 		},
 		{
-			// e.g. the file isn't readable by the non-root download user
+			// e.g. it was deleted from the node, or a directory above it isn't searchable by the non-root download user
 			name:     "file check never finds the file",
 			podPhase: corev1.PodRunning,
 			exec: func(context.CancelFunc) func(context.Context, *corev1.Pod, []string) (string, error) {
 				return func(context.Context, *corev1.Pod, []string) (string, error) { return "", nil }
 			},
-			wantErr: ErrFileNotAccessible,
-			wantMsg: "runs as user 65534: the file and its directories must be readable by other users",
+			wantErr: ErrFileNotFound,
+			wantMsg: "file not found; if it's there, a directory above it isn't searchable by other users (o+x), " +
+				"which the download pod needs since it runs as user 65534",
+		},
+		{
+			// The file is there, but the non-root download user can't read it: no point retrying.
+			name:     "the file isn't readable",
+			podPhase: corev1.PodRunning,
+			exec: func(context.CancelFunc) func(context.Context, *corev1.Pod, []string) (string, error) {
+				return func(context.Context, *corev1.Pod, []string) (string, error) { return fileNotReadableMarker + "\n", nil }
+			},
+			wantErr:    ErrFileNotReadable,
+			wantMsg:    "file is not readable by the download pod, which runs as user 65534: the file must be readable by other users (o+r)",
+			wantWithin: 1900 * time.Millisecond,
 		},
 		{
 			// On the last attempt no retry wait follows, so the interrupt must be noticed right after the check, not
@@ -2194,6 +2358,79 @@ func TestCreateStreamingTarGzArchiveLeavesAnExistingArchive(t *testing.T) {
 	}
 }
 
+// captureStdout returns what fn prints to os.Stdout.
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	printed := make(chan string)
+	go func() {
+		b, _ := io.ReadAll(r)
+		printed <- string(b)
+	}()
+	original := os.Stdout
+	os.Stdout = w
+	func() {
+		defer func() {
+			os.Stdout = original
+			_ = w.Close()
+		}()
+		fn()
+	}()
+	return <-printed
+}
+
+// "download --all" reports the archive it saved, and doesn't report one when no file could be downloaded.
+func TestDownloadAllCapturesReportsTheArchive(t *testing.T) {
+	originalBaseDir, originalOutputPath, originalAllNamespaces := opts.hostPathBaseDir, outputPath, downloadAllNamespaces
+	t.Cleanup(func() {
+		opts.hostPathBaseDir, outputPath, downloadAllNamespaces = originalBaseDir, originalOutputPath, originalAllNamespaces
+	})
+	opts.hostPathBaseDir, downloadAllNamespaces = testHostPathBaseDir, false
+
+	for _, tt := range []struct {
+		name        string
+		read        func(context.Context, *corev1.Pod) (string, error)
+		wantArchive bool
+	}{
+		{
+			name:        "a file is downloaded",
+			read:        func(context.Context, *corev1.Pod) (string, error) { return "pcap", nil },
+			wantArchive: true,
+		},
+		{
+			name: "no file can be downloaded",
+			read: func(context.Context, *corev1.Pod) (string, error) { return "", errExecFailed },
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			outputPath = t.TempDir()
+			job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+				Name: testCaptureName, Namespace: "ns", Labels: captureUtils.GetJobLabelsFromCaptureName(testCaptureName),
+			}}
+			kubeClient := fake.NewClientset(NewLinuxNode("node"), job, NewCapturePodsWithStatus(testCaptureName, "ns", "node", corev1.PodSucceeded))
+			fakeDownloadsWith(t, kubeClient, tt.read)
+			useKubeClient(t, kubeClient)
+
+			var err error
+			printed := captureStdout(t, func() { err = downloadAllCaptures(context.Background(), &rest.Config{}, "ns") })
+			require.NoError(t, err)
+
+			archives, globErr := filepath.Glob(filepath.Join(outputPath, "all-captures-*.tar.gz"))
+			require.NoError(t, globErr)
+			if tt.wantArchive {
+				require.Len(t, archives, 1)
+				require.Contains(t, printed, "Successfully created archive: "+archives[0])
+			} else {
+				require.Empty(t, archives)
+				require.Contains(t, printed, "No capture files were successfully downloaded")
+				require.NotContains(t, printed, "Successfully created archive", "no archive may be reported as created")
+			}
+			requireNoPartialFiles(t, outputPath)
+		})
+	}
+}
+
 // writeFailingFile accepts okWrites writes, then fails every write, like a disk that fills up.
 type writeFailingFile struct{ okWrites int }
 
@@ -2252,8 +2489,8 @@ func TestCreateStreamingTarGzArchiveFailsWhenWritingFails(t *testing.T) {
 	}
 }
 
-// finalizeArchive writes the end of the archive in the right order; if that fails, the error is returned, so the
-// command doesn't report a corrupt archive as created.
+// finalizeArchive writes the end of the archive in the right order, then flushes the file to disk and closes it; if any
+// of that fails, the error is returned, so the command doesn't report a corrupt archive as created.
 func TestFinalizeArchive(t *testing.T) {
 	newArchive := func(t *testing.T) (*os.File, *gzip.Writer, *tar.Writer) {
 		f, err := os.Create(filepath.Join(t.TempDir(), "all.tar.gz"))
@@ -2287,6 +2524,39 @@ func TestFinalizeArchive(t *testing.T) {
 		f, gz, tw := newArchive(t)
 		require.NoError(t, f.Close()) // e.g. the disk filled up: the remaining data can't be written
 		require.Error(t, finalizeArchive(tw, gz, f))
+	})
+
+	t.Run("the archive is flushed to disk once it's complete", func(t *testing.T) {
+		f, gz, tw := newArchive(t)
+		original := syncFile
+		var syncs int
+		syncFile = func(synced *os.File) error {
+			syncs++
+			require.Same(t, f, synced)
+			// The end of the archive must be written before the flush: the gzip stream is complete.
+			r, err := os.Open(f.Name())
+			require.NoError(t, err)
+			defer r.Close()
+			gr, err := gzip.NewReader(r)
+			require.NoError(t, err)
+			_, err = io.ReadAll(gr)
+			require.NoError(t, err, "the archive must be flushed after its end is written")
+			return original(synced)
+		}
+		t.Cleanup(func() { syncFile = original })
+
+		require.NoError(t, finalizeArchive(tw, gz, f))
+		require.Equal(t, 1, syncs)
+	})
+
+	t.Run("the archive can't be flushed to disk", func(t *testing.T) {
+		f, gz, tw := newArchive(t)
+		original := syncFile
+		syncFile = func(*os.File) error { return errDiskFull }
+		t.Cleanup(func() { syncFile = original })
+
+		require.ErrorIs(t, finalizeArchive(tw, gz, f), errDiskFull)
+		require.ErrorIs(t, f.Close(), os.ErrClosed, "the file is still closed")
 	})
 }
 
@@ -2324,6 +2594,65 @@ func TestRunUntilInterrupted(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("the interrupt was ignored")
 		}
+	})
+
+	t.Run("starts nothing after an interrupt", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		started := make(chan struct{})
+
+		_, err := runUntilInterrupted(ctx, func() (string, error) {
+			close(started)
+			return "listing", nil
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		select {
+		case <-started:
+			t.Fatal("a request was started after the interrupt")
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+
+	t.Run("drops a result that comes with an interrupt", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		_, err := runUntilInterrupted(ctx, func() (string, error) {
+			cancel() // the request completes as Ctrl+C is pressed
+			return "listing", nil
+		})
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+// Without hard links (e.g. on FAT), the complete archive is renamed into place, still only if its name isn't taken.
+func TestPublishArchiveWithoutHardLinks(t *testing.T) {
+	original := linkFile
+	linkFile = func(oldname, newname string) error {
+		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: errors.ErrUnsupported}
+	}
+	t.Cleanup(func() { linkFile = original })
+	newArchive := func(t *testing.T) (partial, archive string) {
+		dir := t.TempDir()
+		partial, archive = filepath.Join(dir, "all.tar.gz"+partialFileSuffix), filepath.Join(dir, "all.tar.gz")
+		require.NoError(t, os.WriteFile(partial, []byte("archive"), 0o600))
+		return partial, archive
+	}
+
+	t.Run("the name is free", func(t *testing.T) {
+		partial, archive := newArchive(t)
+		require.NoError(t, publishArchive(partial, archive))
+		got, err := os.ReadFile(archive)
+		require.NoError(t, err)
+		require.Equal(t, "archive", string(got))
+		require.NoFileExists(t, partial)
+	})
+
+	t.Run("the name is taken", func(t *testing.T) {
+		partial, archive := newArchive(t)
+		require.NoError(t, os.WriteFile(archive, []byte("another run's archive"), 0o600))
+		require.ErrorIs(t, publishArchive(partial, archive), fs.ErrExist)
+		got, err := os.ReadFile(archive)
+		require.NoError(t, err)
+		require.Equal(t, "another run's archive", string(got))
 	})
 }
 
@@ -2369,8 +2698,10 @@ func TestCreateStreamingTarGzArchiveStopsWhenInterrupted(t *testing.T) {
 		// One capture, so that skipping the failed file and finishing would return no error (and a partial archive).
 		oneCapture := map[Key][]batchv1.Job{{Name: captureA, Namespace: "ns"}: nil}
 		archive := filepath.Join(t.TempDir(), "all.tar.gz")
-		_, err := createStreamingTarGzArchive(ctx, archive, oneCapture, kubeClient, &rest.Config{})
+		var err error
+		printed := captureStdout(t, func() { _, err = createStreamingTarGzArchive(ctx, archive, oneCapture, kubeClient, &rest.Config{}) })
 		require.ErrorIs(t, err, context.Canceled)
+		require.NotContains(t, printed, "Warning", "the interrupted download isn't a failure to warn about")
 		require.Equal(t, 1, countDownloadPodCreates(kubeClient))
 		require.NoFileExists(t, archive, "an interrupted download must not leave an archive")
 		requireNoPartialFiles(t, filepath.Dir(archive))
@@ -2388,8 +2719,10 @@ func TestCreateStreamingTarGzArchiveStopsWhenInterrupted(t *testing.T) {
 
 		oneCapture := map[Key][]batchv1.Job{{Name: captureA, Namespace: "ns"}: nil}
 		archive := filepath.Join(t.TempDir(), "all.tar.gz")
-		_, err := createStreamingTarGzArchive(ctx, archive, oneCapture, kubeClient, &rest.Config{})
+		var err error
+		printed := captureStdout(t, func() { _, err = createStreamingTarGzArchive(ctx, archive, oneCapture, kubeClient, &rest.Config{}) })
 		require.ErrorIs(t, err, context.Canceled, "an interrupt must not be reported as success")
+		require.NotContains(t, printed, "Warning", "the interrupted listing isn't a failure to warn about")
 		require.Zero(t, countDownloadPodCreates(kubeClient))
 		require.NoFileExists(t, archive, "an interrupted download must not leave an archive")
 		requireNoPartialFiles(t, filepath.Dir(archive))

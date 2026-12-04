@@ -7,10 +7,13 @@ package capture
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -36,6 +39,42 @@ func TestInterruptibleContextIsCancelledBySignal(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the context wasn't cancelled by SIGTERM")
 	}
+}
+
+// interruptibleContextChildEnv makes TestInterruptibleContextSecondSignalEndsTheCLI run as its own child process.
+const interruptibleContextChildEnv = "RETINA_TEST_INTERRUPTIBLE_CONTEXT_CHILD"
+
+// firstSignalHandled is printed by the child once the first SIGTERM has cancelled its context.
+const firstSignalHandled = "first signal handled"
+
+// The first SIGTERM (or Ctrl+C) only cancels the download, so its cleanup can run; a second one ends the CLI right
+// away. Checked in a child process, since the second signal kills it.
+func TestInterruptibleContextSecondSignalEndsTheCLI(t *testing.T) {
+	if os.Getenv(interruptibleContextChildEnv) == "1" {
+		ctx, cancel := interruptibleContext(context.Background())
+		defer cancel()
+		require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
+		<-ctx.Done()
+		fmt.Println(firstSignalHandled)
+		// The default handling is restored just after the context is cancelled, so keep signalling until it ends the
+		// process.
+		for range 50 {
+			require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM))
+			time.Sleep(100 * time.Millisecond)
+		}
+		return // only reached if the second signal is ignored
+	}
+
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestInterruptibleContextSecondSignalEndsTheCLI$", "-test.v") //nolint:gosec // runs this test binary itself
+	cmd.Env = append(os.Environ(), interruptibleContextChildEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	require.Contains(t, string(out), firstSignalHandled, "the first signal must only cancel the context")
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, "the second signal must end the process")
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	require.True(t, ok)
+	require.True(t, status.Signaled(), "the second signal must end the process")
+	require.Equal(t, syscall.SIGTERM, status.Signal())
 }
 
 // interruptingSender stands in for the blob service: on the first request it sends SIGTERM to the test process (the
@@ -132,9 +171,91 @@ func TestCreateStreamingTarGzArchiveReportsFailedRemoval(t *testing.T) {
 
 	_, err := createStreamingTarGzArchive(ctx, archive, map[Key][]batchv1.Job{{Name: "c", Namespace: "ns"}: nil}, kubeClient, &rest.Config{})
 	require.ErrorIs(t, err, context.Canceled)
-	warnings := logs.FilterMessage("Failed to remove incomplete archive").All()
+	warnings := logs.FilterMessage("Failed to remove a .partial file; it can be deleted").All()
 	require.Len(t, warnings, 1)
 	require.Equal(t, archive+partialFileSuffix, warnings[0].ContextMap()["path"])
 	require.FileExists(t, archive+partialFileSuffix)
 	require.NoFileExists(t, archive)
+}
+
+// The .partial file's name doesn't grow with the file's, so a name at the usual 255-byte limit can still be written.
+func TestReplaceFileWithALongName(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, strings.Repeat("c", 255-len(".tar.gz"))+".tar.gz")
+
+	require.NoError(t, replaceFile(name, []byte("capture-bytes")))
+	got, err := os.ReadFile(name)
+	require.NoError(t, err)
+	require.Equal(t, "capture-bytes", string(got))
+	requireNoPartialFiles(t, dir)
+}
+
+// The Linux file check tells a file the download user can't read from a missing one. A file in a directory the user
+// can't search can't be seen at all, so it's reported like a missing one (whose error mentions directory permissions).
+func TestLinuxFileCheckScriptTellsMissingFromUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any file")
+	}
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available on this system")
+	}
+	dir := t.TempDir()
+	readable := filepath.Join(dir, "readable.tar.gz")
+	require.NoError(t, os.WriteFile(readable, []byte("capture"), 0o600))
+	unreadable := filepath.Join(dir, "unreadable.tar.gz")
+	require.NoError(t, os.WriteFile(unreadable, []byte("capture"), 0o000))
+	unsearchable := filepath.Join(dir, "unsearchable")
+	require.NoError(t, os.Mkdir(unsearchable, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(unsearchable, "hidden.tar.gz"), []byte("capture"), 0o600))
+	require.NoError(t, os.Chmod(unsearchable, 0o600)) // readable, but not searchable
+	t.Cleanup(func() { _ = os.Chmod(unsearchable, 0o700) })
+
+	for _, tt := range []struct {
+		name, path, want string
+	}{
+		{name: "readable", path: readable, want: fileExistsMarker},
+		{name: "not readable", path: unreadable, want: fileNotReadableMarker},
+		{name: "missing", path: filepath.Join(dir, "missing.tar.gz"), want: ""},
+		{name: "in a directory that can't be searched", path: filepath.Join(unsearchable, "hidden.tar.gz"), want: ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out, err := exec.CommandContext(t.Context(), shPath, "-c", linuxFileCheckScript, "sh", tt.path).CombinedOutput() //nolint:gosec // fixed test paths
+			require.NoError(t, err, string(out))
+			require.Equal(t, tt.want, strings.TrimSpace(string(out)))
+		})
+	}
+}
+
+// replaceFile replaces whatever has the file's name, so a symlink placed in the output directory is replaced instead of
+// written through.
+func TestReplaceFileDoesNotWriteThroughASymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	require.NoError(t, os.WriteFile(target, []byte("target"), 0o600))
+	link := filepath.Join(dir, "capture.tar.gz")
+	require.NoError(t, os.Symlink(target, link))
+
+	require.NoError(t, replaceFile(link, []byte("capture-bytes")))
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	require.True(t, info.Mode().IsRegular(), "the symlink must be replaced by a regular file")
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "target", string(got), "the symlink's target must not be written")
+}
+
+// If the output location can't be used, e.g. because a path component is a file, "download --all" fails before
+// downloading anything. (On Windows, such a path is reported as not found, and creating the archive fails instead.)
+func TestCreateStreamingTarGzArchiveFailsForAnUnusableOutputPath(t *testing.T) {
+	notADirectory := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(notADirectory, nil, 0o600))
+	kubeClient := newDownloadKubeClient(nil)
+
+	saved, err := createStreamingTarGzArchive(context.Background(), filepath.Join(notADirectory, "all.tar.gz"),
+		map[Key][]batchv1.Job{{Name: "c", Namespace: "ns"}: nil}, kubeClient, &rest.Config{})
+	require.ErrorIs(t, err, syscall.ENOTDIR)
+	require.ErrorContains(t, err, "failed to create archive file: checking whether")
+	require.False(t, saved)
+	require.Zero(t, countDownloadPodCreates(kubeClient))
 }
