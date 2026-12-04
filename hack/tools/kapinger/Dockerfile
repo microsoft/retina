@@ -1,6 +1,6 @@
 # Linux builder - runs natively on the target platform (amd64 or arm64)
 # skopeo inspect docker://mcr.microsoft.com/oss/go/microsoft/golang:1.26 --format "{{.Name}}@{{.Digest}}"
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.26@sha256:98b3c2df6120fc284daec292b1e28b2f32aade85efeb8d4ec884ecdf070d18bb AS builder
+FROM mcr.microsoft.com/oss/go/microsoft/golang:1.26@sha256:e9d6b9793f1b819399c2ec4fb151143b0d9029ad36d5e783f14b9fe781b919f6 AS builder
 
 WORKDIR /build
 ADD . .
@@ -17,7 +17,7 @@ CMD ["./kapinger"]
 
 # Windows builder - cross-compiles from Linux amd64 (GOOS=windows is not affected by systemcrypto)
 # skopeo inspect docker://mcr.microsoft.com/oss/go/microsoft/golang:1.26 --format "{{.Name}}@{{.Digest}}"
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26@sha256:98b3c2df6120fc284daec292b1e28b2f32aade85efeb8d4ec884ecdf070d18bb AS windows-builder
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/oss/go/microsoft/golang:1.26@sha256:e9d6b9793f1b819399c2ec4fb151143b0d9029ad36d5e783f14b9fe781b919f6 AS windows-builder
 
 WORKDIR /build
 ADD . .
