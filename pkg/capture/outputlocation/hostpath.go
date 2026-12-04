@@ -19,6 +19,13 @@ type HostPath struct {
 	l *log.ZapLogger
 }
 
+// captureFileMode is the mode of the capture files written to the host path. The CLI's download pod reads them as a
+// non-root user, so they must be readable by other users.
+const captureFileMode os.FileMode = 0o644
+
+// chmodCaptureFile is (*os.File).Chmod; a variable so tests can make it fail.
+var chmodCaptureFile = (*os.File).Chmod
+
 var _ Location = &HostPath{}
 
 func NewHostPath(logger *log.ZapLogger) Location {
@@ -59,6 +66,13 @@ func (hp *HostPath) Output(_ context.Context, srcFilePath string) error {
 		return err
 	}
 	defer destFile.Close()
+	// Set explicitly: the mode os.Create uses is reduced by the umask, and an existing file keeps its own mode. If that
+	// fails, the capture is still copied and only a warning is logged: a file that only root can read is better than
+	// none, and the CLI's download error then says the file isn't readable.
+	if chmodErr := chmodCaptureFile(destFile, captureFileMode); chmodErr != nil {
+		hp.l.Warn("Failed to make the capture file readable by other users: the CLI's download pod won't be able to read it",
+			zap.String("path", fileHostPath), zap.Error(chmodErr))
+	}
 
 	_, err = io.Copy(destFile, srcFile)
 	return err
