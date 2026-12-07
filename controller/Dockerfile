@@ -121,9 +121,11 @@ RUN --mount=type=cache,target="/root/.cache/go-build" go build -v -o /go/bin/ret
 
 # tools image
 FROM azurelinux-core AS tools
+# Keep the fixed RPM pin until the base image includes it; verify both architectures before removing.
 RUN tdnf install -y \
     clang \
     bpftool \
+    expat-2.10.0-2.azl3 \
     iproute \
     iptables \
     tcpdump \

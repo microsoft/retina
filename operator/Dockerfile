@@ -11,7 +11,10 @@ ARG APP_INSIGHTS_ID
 WORKDIR /workspace
 COPY . .
 
-RUN tdnf install -y jq
+# Keep the fixed RPM pin until the base image includes it; verify both architectures before removing.
+RUN tdnf install -y \
+	expat-2.10.0-2.azl3 \
+	jq
 
 # Default linux/architecture.
 ARG GOOS=linux

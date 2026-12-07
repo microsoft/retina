@@ -35,6 +35,7 @@ RUN set -eux; \
 # skopeo inspect docker://mcr.microsoft.com/azurelinux/base/core:3.0 --format "{{.Name}}@{{.Digest}}"
 FROM mcr.microsoft.com/azurelinux/base/core:3.0.20261128@sha256:d0364d7a968b9f88631fd0c84b007339d9598b5fcdb2e9bfda0a8c898f7ba742
 
+# Keep the fixed RPM pin until the base image includes it; verify both architectures before removing.
 RUN tdnf install -y \
 	bind-utils \
 	conntrack \
@@ -42,6 +43,7 @@ RUN tdnf install -y \
 	curl \
 	ebtables-legacy \
 	ethtool \
+	expat-2.10.0-2.azl3 \
 	iperf3 \
 	iproute \
 	ipset \
