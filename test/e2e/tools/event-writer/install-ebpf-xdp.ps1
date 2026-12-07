@@ -5,11 +5,10 @@
 # Version configuration
 # These versions are only installed on Windows Server 2022. Windows Server 2025 node images already
 # ship eBPF for Windows 1.5.0, so Enable-PreinstalledEbpfXdp just starts it.
-# TODO: the event writer is built against the eBPF 1.1.0 SDK (packages.config, event_writer.vcxproj and
-# ebpfVersion in .azure-pipelines/ci.yml). It works on the 1.5.0 runtime, but moving the SDK, this version
-# and the Windows Server 2022 install to 1.5.0 would remove the mismatch. That needs a rebuilt event-writer
-# image and a check of the 1.5.0 MSI on Windows Server 2022.
-$Script:eBPFVersion = "1.1.0"
+# Keep eBPFVersion in line with the eBPF SDK the event writer is built against (packages.config,
+# event_writer.vcxproj, ebpfVersion in .azure-pipelines/ci.yml and EBPF_VERSION in
+# .github/workflows/e2e-test-event-writer.yml), so every node runs the runtime the driver was built for.
+$Script:eBPFVersion = "1.5.0"
 $Script:RetinaEbpfAPIVersion = "1.6.0"
 $Script:XDPRuntimeVersion = "1.3.0"
 
@@ -445,7 +444,7 @@ Function Install-eBPF
 
       Write-Host 'Installing extended Berkley Packet Filter for Windows'
       # Download eBPF-for-Windows.
-      $packageEbpfUrl  = "https://github.com/microsoft/ebpf-for-windows/releases/download/Release-v$Script:eBPFVersion/ebpf-for-windows.x64.$Script:eBPFVersion.msi"
+      $packageEbpfUrl  = "https://github.com/microsoft/ebpf-for-windows/releases/download/v$Script:eBPFVersion/ebpf-for-windows.x64.$Script:eBPFVersion.msi"
       Invoke-WebRequest -Uri $packageEbpfUrl -OutFile "$LocalPath\ebpf-for-windows.x64.$Script:eBPFVersion.msi"
 
       Start-Process -FilePath "$($env:WinDir)\System32\MSIExec.exe" -ArgumentList @("/i", "$LocalPath\ebpf-for-windows.x64.$Script:eBPFVersion.msi", "/qn", "INSTALLFOLDER=`"$($env:ProgramFiles)\ebpf-for-windows`"", "ADDLOCAL=eBPF_Runtime_Components") -PassThru | Wait-Process
@@ -714,12 +713,12 @@ Function Install-XDP
    Why WS2025 does not use Install-eBPF, Install-XDP, Install-VCRuntime and Install-RetinaEbpfAPI:
    AKS Windows Server 2025 images already include eBPF for Windows (1.5.0), XDP, the VC++ runtime
    and retinaebpfapi.dll, but leave the driver services disabled unless Windows Cilium Networking
-   is enabled on the cluster. Installing our pinned eBPF 1.1.0 MSI over that does not work: the MSI
-   only creates the driver services on a fresh install, not on repair. WS2022 images ship none of
-   this, so they still use the Install-* functions.
+   is enabled on the cluster. Installing the eBPF MSI over that is unnecessary, and does not work to
+   recreate the drivers: the MSI only creates the driver services on a fresh install, not on repair.
+   WS2022 images ship none of this, so they still use the Install-* functions.
 
-   The event writer was built against the 1.1.0 SDK but loads and pins its maps on the 1.5.0
-   runtime, so it is enough to start what the image already has.
+   The image's eBPF version matches the one the event writer is built against and that WS2022
+   installs ($Script:eBPFVersion), so it is enough to start what the image already has.
 
    Returns TRUE once the services are running and EbpfApi.dll is available in System32.
 #>

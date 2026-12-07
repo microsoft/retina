@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup Label="PackageVersions">
-    <EbpfVersion>1.1.0</EbpfVersion>
+    <EbpfVersion>1.5.0</EbpfVersion>
     <XdpSdkVersion>1.3.0</XdpSdkVersion>
   </PropertyGroup>
   <Import Project="packages\Microsoft.XDP-for-Windows.Sdk.$(XdpSdkVersion)\build\native\Microsoft.XDP-for-Windows.Sdk.props" Condition="Exists('packages\Microsoft.XDP-for-Windows.Sdk.$(XdpSdkVersion)\build\native\Microsoft.XDP-for-Windows.Sdk.props')" />

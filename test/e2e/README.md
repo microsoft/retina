@@ -78,7 +78,7 @@ See [Windows E2E](../../docs/08-Contributing/02-development.md) in the developme
 [`tools/event-writer/install-ebpf-xdp.ps1`](./tools/event-writer/install-ebpf-xdp.ps1) runs on every Windows node to prepare it for the eBPF metrics tests:
 
 - **Both versions:** enables test signing and reboots (the test-only event writer driver is not production-signed), sets `CiliumOnWindows` to 1, and writes a ready file that the pod's readiness probe checks.
-- **WS2022:** the node image has no eBPF, so the script installs the pinned eBPF 1.1.0 MSI, XDP, the VC++ runtime and `retinaebpfapi.dll`.
+- **WS2022:** the node image has no eBPF, so the script installs the pinned eBPF 1.5.0 MSI, XDP, the VC++ runtime and `retinaebpfapi.dll`.
 - **WS2025:** the node image already ships eBPF 1.5.0, XDP, the VC++ runtime and `retinaebpfapi.dll`, with the drivers disabled. The script only starts the `eBPFCore`, `NetEbpfExt`, `XDP` and `eBPFSvc` services and copies `EbpfApi.dll` to System32.
 
 The event writer stands in for Cilium on Windows: it writes the events that Retina's `ebpfwindows` plugin reads from the pinned maps. This setup simulates Windows Cilium Networking rather than running it.

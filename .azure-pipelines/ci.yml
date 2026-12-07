@@ -269,7 +269,7 @@ extends:
             variables:
               ob_outputDirectory: $(Build.SourcesDirectory)\out
               eventWriterPath: $(Build.SourcesDirectory)\test\e2e\tools\event-writer
-              ebpfVersion: '1.1.0'
+              ebpfVersion: '1.5.0'
               nugetFeed: https://pkgs.dev.azure.com/github-private/microsoft/_packaging/microsoft_PublicPackages/nuget/v3/index.json
             steps:
               - task: NuGetToolInstaller@1
