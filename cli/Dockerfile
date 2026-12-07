@@ -30,18 +30,6 @@ RUN --mount=type=cache,target="/root/.cache/go-build" \
 # without the bloat of the full Go SDK image (python, gcc, systemd, etc.)
 # skopeo inspect docker://mcr.microsoft.com/azurelinux/base/core:3.0 --format "{{.Name}}@{{.Digest}}"
 FROM mcr.microsoft.com/azurelinux/base/core:3.0.20261128@sha256:d0364d7a968b9f88631fd0c84b007339d9598b5fcdb2e9bfda0a8c898f7ba742 AS libs
-# Keep fixed RPM pins until the base image includes them; verify both architectures before removing.
-RUN tdnf install -y \
-    expat-2.10.0-1.azl3 \
-    gpgme-1.23.2-3.azl3 \
-    krb5-1.21.3-8.azl3 \
-    openssl-3.3.7-9.azl3 \
-    openssl-libs-3.3.7-9.azl3 \
-    pcre2-10.48-1.azl3 \
-    popt-1.19-2.azl3 \
-    sqlite-libs-3.44.0-5.azl3 \
-    zlib-1.3.2-2.azl3 \
-    && tdnf clean all
 
 # Target 1: Distroless (secure, minimal)
 # skopeo inspect docker://mcr.microsoft.com/azurelinux/distroless/minimal:3.0 --format "{{.Name}}@{{.Digest}}"
@@ -61,18 +49,6 @@ COPY --from=builder /workspace/kubectl-retina .
 # kubectl-retina binary is cross-compiled for the target arch and would fail
 # to run inside a wrong-arch base image.
 FROM mcr.microsoft.com/azurelinux/base/core:3.0.20261128@sha256:d0364d7a968b9f88631fd0c84b007339d9598b5fcdb2e9bfda0a8c898f7ba742 AS shell-target
-# Keep fixed RPM pins until the base image includes them; verify both architectures before removing.
-RUN tdnf install -y \
-    expat-2.10.0-1.azl3 \
-    gpgme-1.23.2-3.azl3 \
-    krb5-1.21.3-8.azl3 \
-    openssl-3.3.7-9.azl3 \
-    openssl-libs-3.3.7-9.azl3 \
-    pcre2-10.48-1.azl3 \
-    popt-1.19-2.azl3 \
-    sqlite-libs-3.44.0-5.azl3 \
-    zlib-1.3.2-2.azl3 \
-    && tdnf clean all
 WORKDIR /
 COPY --from=builder /workspace/kubectl-retina /bin/kubectl-retina
 RUN chmod +x /bin/kubectl-retina

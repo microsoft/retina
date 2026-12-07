@@ -121,24 +121,14 @@ RUN --mount=type=cache,target="/root/.cache/go-build" go build -v -o /go/bin/ret
 
 # tools image
 FROM azurelinux-core AS tools
-# Keep fixed RPM pins until the base image includes them; verify both architectures before removing.
 RUN tdnf install -y \
     clang \
     bpftool \
-    expat-2.10.0-1.azl3 \
-    gpgme-1.23.2-3.azl3 \
     iproute \
     iptables \
-    krb5-1.21.3-8.azl3 \
-    openssl-3.3.7-9.azl3 \
-    openssl-libs-3.3.7-9.azl3 \
-    pcre2-10.48-1.azl3 \
-    popt-1.19-2.azl3 \
-    sqlite-libs-3.44.0-5.azl3 \
     tcpdump \
     which \
-    ca-certificates \
-    zlib-1.3.2-2.azl3
+    ca-certificates
 RUN mkdir -p /tmp/bin
 RUN arr="clang tcpdump ip ss iptables-legacy iptables-legacy-save iptables-nft iptables-nft-save cp uname" ;\
     for i in $arr; do    \
