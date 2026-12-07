@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cilium/cilium/pkg/hubble/container"
 	api "github.com/microsoft/retina/crd/api/v1alpha1"
@@ -21,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"go.uber.org/zap"
+	clocktesting "k8s.io/utils/clock/testing"
 )
 
 const (
@@ -35,8 +37,15 @@ func TestPodDeletionRoutesMetricCleanup(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		first := NewMockAdvMetricsInterface(ctrl)
 		second := NewMockAdvMetricsInterface(ctrl)
-		first.EXPECT().DeletePodMetrics("ns", "pod").Return(2)
-		second.EXPECT().DeletePodMetrics("ns", "pod").Return(1)
+		calls := make(chan struct{}, 2)
+		first.EXPECT().DeletePodMetrics("ns", "pod").DoAndReturn(func(string, string) int {
+			calls <- struct{}{}
+			return 2
+		})
+		second.EXPECT().DeletePodMetrics("ns", "pod").DoAndReturn(func(string, string) int {
+			calls <- struct{}{}
+			return 1
+		})
 
 		m := &Module{
 			RWMutex: &sync.RWMutex{},
@@ -46,8 +55,28 @@ func TestPodDeletionRoutesMetricCleanup(t *testing.T) {
 				"second": second,
 			},
 		}
+		ctx, cancel := context.WithCancel(context.Background())
+		fakeClock := clocktesting.NewFakeClock(time.Unix(1, 0))
+		run := newPodMetricCleanupRun(ctx, fakeClock)
+		m.podMetricCleanup = run
+		m.wg.Add(1)
+		go m.runPodMetricCleanup(run)
+		defer func() {
+			cancel()
+			run.stop()
+			m.wg.Wait()
+		}()
 		pod := common.NewRetinaEndpoint("pod", "ns", nil)
 		m.PodCallBackFn(cache.NewCacheEvent(cache.EventTypePodDeleted, pod))
+		waitForCleanupTimer(t, fakeClock)
+		fakeClock.Step(podMetricCleanupDelay)
+		for range 2 {
+			select {
+			case <-calls:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for metric cleanup")
+			}
+		}
 	})
 
 	t.Run("rejects invalid identity", func(t *testing.T) {
@@ -70,7 +99,11 @@ func TestPodDeletionRoutesMetricCleanup(t *testing.T) {
 		daemonCache := cache.NewMockCacheInterface(ctrl)
 		ip := net.IPv4(10, 0, 0, 1)
 		replacement := common.NewRetinaEndpoint("replacement", "ns", &common.IPAddresses{IPv4: ip})
-		metric.EXPECT().DeletePodMetrics("ns", "deleted").Return(1)
+		cleanupDone := make(chan struct{})
+		metric.EXPECT().DeletePodMetrics("ns", "deleted").DoAndReturn(func(string, string) int {
+			close(cleanupDone)
+			return 1
+		})
 		daemonCache.EXPECT().GetPodByIP(ip.String()).Return(replacement)
 
 		m := &Module{
@@ -80,9 +113,27 @@ func TestPodDeletionRoutesMetricCleanup(t *testing.T) {
 			daemonCache: daemonCache,
 			dirtyPods:   common.NewDirtyCache(),
 		}
+		ctx, cancel := context.WithCancel(context.Background())
+		fakeClock := clocktesting.NewFakeClock(time.Unix(1, 0))
+		run := newPodMetricCleanupRun(ctx, fakeClock)
+		m.podMetricCleanup = run
+		m.wg.Add(1)
+		go m.runPodMetricCleanup(run)
+		defer func() {
+			cancel()
+			run.stop()
+			m.wg.Wait()
+		}()
 		deleted := common.NewRetinaEndpoint("deleted", "ns", &common.IPAddresses{IPv4: ip})
 		m.PodCallBackFn(cache.NewCacheEvent(cache.EventTypePodDeleted, deleted))
 		assert.Empty(t, m.dirtyPods.GetDeleteList())
+		waitForCleanupTimer(t, fakeClock)
+		fakeClock.Step(podMetricCleanupDelay)
+		select {
+		case <-cleanupDone:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for metric cleanup")
+		}
 	})
 }
 
