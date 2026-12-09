@@ -32,6 +32,7 @@ import (
 	"go.uber.org/zap"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/kubernetes"
@@ -40,6 +41,7 @@ import (
 	"k8s.io/kubectl/pkg/scheme"
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
+	"k8s.io/utils/ptr"
 )
 
 // NodeOS represents the operating system of a Kubernetes node
@@ -67,6 +69,16 @@ const (
 	// $1 (a positional parameter), never spliced into the script text, so it
 	// can't be re-parsed as shell syntax.
 	linuxFileCheckScript = `if [ -r "$1" ]; then echo ` + fileExistsMarker + `; fi`
+)
+
+const (
+	// downloadPodMaxLifetimeSeconds bounds how long a download pod runs if the CLI exits before deleting it: it's the
+	// pod's activeDeadlineSeconds and the length of its keep-alive command. The CLI deletes the pod as soon as the
+	// download ends, so this only needs to leave room for reading a large file.
+	downloadPodMaxLifetimeSeconds = 1800
+	// downloadPodRequestTimeout bounds creating and deleting a download pod. Both still run after Ctrl+C.
+	downloadPodRequestTimeout = 30 * time.Second
+	windowsShell              = "cmd"
 )
 
 // hostPath and fileName come from pod annotations, which are not guaranteed
@@ -127,6 +139,9 @@ type DownloadCmd struct {
 	KeepAliveCommand []string
 	FileCheckCommand []string
 	FileReadCommand  []string
+	// SecurityContext is the download container's security context; nil on Windows, where the Linux settings
+	// don't apply.
+	SecurityContext *corev1.SecurityContext
 }
 
 // DownloadService encapsulates the download functionality and shared dependencies
@@ -136,6 +151,8 @@ type DownloadService struct {
 	namespace  string
 	// hostPathBaseDir is the node directory that capture files must be in.
 	hostPathBaseDir string
+	// execInPod runs a command in the download pod; createDownloadExec outside tests.
+	execInPod func(ctx context.Context, pod *corev1.Pod, command []string) (string, error)
 }
 
 // Key represents a unique capture identifier
@@ -147,12 +164,14 @@ type Key struct {
 // NewDownloadService creates a new download service with shared dependencies. Only capture files under
 // hostPathBaseDir (DefaultHostPathBaseDir when empty) are downloaded.
 func NewDownloadService(kubeClient kubernetes.Interface, config *rest.Config, namespace, hostPathBaseDir string) *DownloadService {
-	return &DownloadService{
+	ds := &DownloadService{
 		kubeClient:      kubeClient,
 		config:          config,
 		namespace:       namespace,
 		hostPathBaseDir: hostPathBaseDir,
 	}
+	ds.execInPod = ds.createDownloadExec
+	return ds
 }
 
 func getDownloadCmd(node *corev1.Node, hostPath, fileName, hostPathBaseDir string) (*DownloadCmd, error) {
@@ -203,9 +222,9 @@ func getDownloadCmd(node *corev1.Node, hostPath, fileName, hostPathBaseDir strin
 			ContainerImage:   getWindowsContainerImage(node),
 			SrcFilePath:      srcFilePath,
 			MountPath:        mountPath,
-			KeepAliveCommand: []string{"cmd", "/c", "echo Download pod ready & ping -n 3601 127.0.0.1 > nul"},
-			FileCheckCommand: []string{"cmd", "/c", "if", "exist", srcFilePath, "echo", fileExistsMarker},
-			FileReadCommand:  []string{"cmd", "/c", "type", srcFilePath},
+			KeepAliveCommand: []string{windowsShell, "/c", fmt.Sprintf("echo Download pod ready & ping -n %d 127.0.0.1 > nul", downloadPodMaxLifetimeSeconds+1)},
+			FileCheckCommand: []string{windowsShell, "/c", "if", "exist", srcFilePath, "echo", fileExistsMarker},
+			FileReadCommand:  []string{windowsShell, "/c", "type", srcFilePath},
 		}, nil
 	case LinuxOS:
 		mountPath := path.Join("/host", baseDir)
@@ -215,12 +234,26 @@ func getDownloadCmd(node *corev1.Node, hostPath, fileName, hostPathBaseDir strin
 			ContainerImage:   "mcr.microsoft.com/azurelinux/busybox:1.36",
 			SrcFilePath:      srcFilePath,
 			MountPath:        mountPath,
-			KeepAliveCommand: []string{"sh", "-c", "echo 'Download pod ready'; sleep 3600"},
+			KeepAliveCommand: []string{"sh", "-c", fmt.Sprintf("echo 'Download pod ready'; sleep %d", downloadPodMaxLifetimeSeconds)},
 			FileCheckCommand: []string{"sh", "-c", linuxFileCheckScript, "sh", srcFilePath},
 			FileReadCommand:  []string{"cat", srcFilePath},
+			SecurityContext:  linuxDownloadSecurityContext(),
 		}, nil
 	default:
 		return nil, ErrUnsupportedNodeOS
+	}
+}
+
+// linuxDownloadSecurityContext only allows what the download needs: reading files from the read-only host mount.
+// The container keeps the image's user, root: the capture Job writes capture files as root, and they may not be
+// readable by other users. With every capability dropped, root can't bypass file permissions.
+func linuxDownloadSecurityContext() *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		AllowPrivilegeEscalation: ptr.To(false),
+		Privileged:               ptr.To(false),
+		ReadOnlyRootFilesystem:   ptr.To(true),
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 	}
 }
 
@@ -365,14 +398,13 @@ func (ds *DownloadService) DownloadFileContent(ctx context.Context, nodeName, ho
 	if err != nil {
 		return nil, err
 	}
+	// Registered as soon as the pod exists, so it's deleted whatever fails next, including the readiness wait.
+	defer ds.deleteDownloadPod(ctx, downloadPod.Name)
 
-	// Ensure cleanup
-	defer func() {
-		cleanupErr := ds.kubeClient.CoreV1().Pods(ds.namespace).Delete(ctx, downloadPod.Name, metav1.DeleteOptions{})
-		if cleanupErr != nil {
-			retinacmd.Logger.Warn("Failed to clean up debug pod", zap.String("name", downloadPod.Name), zap.Error(cleanupErr))
-		}
-	}()
+	downloadPod, err = ds.waitForPodReady(ctx, downloadPod.Name)
+	if err != nil {
+		return nil, err
+	}
 
 	fileExists, err := ds.verifyFileExists(ctx, downloadPod, downloadCmd)
 	if err != nil || !fileExists {
@@ -404,7 +436,7 @@ func getCapturePods(ctx context.Context, kubeClient kubernetes.Interface, captur
 
 // executeFileDownload downloads the file content from the pod
 func (ds *DownloadService) executeFileDownload(ctx context.Context, pod *corev1.Pod, downloadCmd *DownloadCmd) ([]byte, error) {
-	content, err := ds.createDownloadExec(ctx, pod, downloadCmd.FileReadCommand)
+	content, err := ds.execInPod(ctx, pod, downloadCmd.FileReadCommand)
 	if err != nil {
 		return nil, errors.Join(ErrExecFileDownload, err)
 	}
@@ -427,12 +459,16 @@ func (ds *DownloadService) createDownloadPod(ctx context.Context, nodeName, capt
 			Labels:    captureUtils.GetDownloadLabelsFromCaptureName(captureName),
 		},
 		Spec: corev1.PodSpec{
-			NodeName: nodeName,
+			NodeName:                      nodeName,
+			ActiveDeadlineSeconds:         ptr.To[int64](downloadPodMaxLifetimeSeconds),
+			TerminationGracePeriodSeconds: ptr.To[int64](0),
+			AutomountServiceAccountToken:  ptr.To(false),
 			Containers: []corev1.Container{
 				{
-					Name:    captureConstants.DownloadContainerName,
-					Image:   downloadCmd.ContainerImage,
-					Command: downloadCmd.KeepAliveCommand,
+					Name:            captureConstants.DownloadContainerName,
+					Image:           downloadCmd.ContainerImage,
+					Command:         downloadCmd.KeepAliveCommand,
+					SecurityContext: downloadCmd.SecurityContext,
 					VolumeMounts: []corev1.VolumeMount{
 						{
 							Name:      "host-mount",
@@ -449,6 +485,8 @@ func (ds *DownloadService) createDownloadPod(ctx context.Context, nodeName, capt
 					VolumeSource: corev1.VolumeSource{
 						HostPath: &corev1.HostPathVolumeSource{
 							Path: downloadCmd.HostPath,
+							// Must already exist: nothing is created on the node.
+							Type: ptr.To(corev1.HostPathDirectory),
 						},
 					},
 				},
@@ -456,13 +494,31 @@ func (ds *DownloadService) createDownloadPod(ctx context.Context, nodeName, capt
 		},
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("download pod not created: %w", err)
+	}
 	fmt.Printf("Creating download pod: %s\n", podName)
-	_, err := ds.kubeClient.CoreV1().Pods(ds.namespace).Create(ctx, podSpec, metav1.CreateOptions{})
+	// Ctrl+C doesn't cut the request short: the pod could then exist without the CLI knowing it has to delete it.
+	createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), downloadPodRequestTimeout)
+	defer cancel()
+	pod, err := ds.kubeClient.CoreV1().Pods(ds.namespace).Create(createCtx, podSpec, metav1.CreateOptions{})
 	if err != nil {
 		return nil, errors.Join(ErrCreateDownloadPod, err)
 	}
+	return pod, nil
+}
 
-	return ds.waitForPodReady(ctx, podName)
+// deleteDownloadPod deletes a download pod. It uses its own context, detached from ctx, so the pod is still deleted
+// when ctx was cancelled (e.g. Ctrl+C) or its deadline passed. The grace period is 1 s, not 0: 0 removes the pod
+// from the API right away while its container may still be running on the node.
+func (ds *DownloadService) deleteDownloadPod(ctx context.Context, podName string) {
+	deleteCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), downloadPodRequestTimeout)
+	defer cancel()
+	err := ds.kubeClient.CoreV1().Pods(ds.namespace).Delete(deleteCtx, podName, metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](1)})
+	if err != nil && !apierrors.IsNotFound(err) {
+		retinacmd.Logger.Warn("Failed to delete download pod; it stops at its deadline",
+			zap.String("namespace", ds.namespace), zap.String("name", podName), zap.Error(err))
+	}
 }
 
 // waitForPodReady waits for the pod to be in running state
@@ -473,6 +529,8 @@ func (ds *DownloadService) waitForPodReady(ctx context.Context, podName string) 
 
 	for {
 		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for download pod to become ready: %w", ctx.Err())
 		case <-timeout:
 			return nil, fmt.Errorf("timeout waiting for download pod to become ready: %w", ErrFailedToCreateDownloadPod)
 		case <-ticker.C:
@@ -495,7 +553,10 @@ func (ds *DownloadService) verifyFileExists(ctx context.Context, pod *corev1.Pod
 	maxAttempts := 3
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		checkOutput, err := ds.createDownloadExec(ctx, pod, downloadCmd.FileCheckCommand)
+		checkOutput, err := ds.execInPod(ctx, pod, downloadCmd.FileCheckCommand)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, fmt.Errorf("checking %s: %w", downloadCmd.SrcFilePath, ctxErr)
+		}
 		if err != nil {
 			if attempt == maxAttempts {
 				return false, fmt.Errorf("failed to check file existence after %d attempts: %w", attempt, err)
@@ -504,9 +565,13 @@ func (ds *DownloadService) verifyFileExists(ctx context.Context, pod *corev1.Pod
 			return true, nil
 		}
 
-		// no retry follows the final attempt, so don't sleep before returning below
+		// no retry follows the final attempt, so don't wait before returning below
 		if attempt < maxAttempts {
-			time.Sleep(time.Duration(attempt*2) * time.Second)
+			select {
+			case <-ctx.Done():
+				return false, fmt.Errorf("checking %s: %w", downloadCmd.SrcFilePath, ctx.Err())
+			case <-time.After(time.Duration(attempt*2) * time.Second):
+			}
 		}
 	}
 
@@ -719,6 +784,9 @@ func createStreamingTarGzArchive(ctx context.Context, outputPath string, capture
 
 	// Process each capture and stream files directly to archive
 	for captureKey := range captureToJobs {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("download interrupted, %s is incomplete: %w", outputPath, err)
+		}
 		currentCaptureName := captureKey.Name
 		currentNamespace := captureKey.Namespace
 		fmt.Printf("Processing capture: %s in namespace: %s\n", currentCaptureName, currentNamespace)
@@ -758,6 +826,10 @@ func createStreamingTarGzArchive(ctx context.Context, outputPath string, capture
 
 			// Download file content (this is still done in memory per file, but not all files at once)
 			content, err := downloadService.DownloadFileContent(ctx, nodeName, hostPath, fileName, currentCaptureName)
+			// After an interrupt, stop instead of warning about and skipping every remaining file.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return fmt.Errorf("download interrupted, %s is incomplete: %w", outputPath, ctxErr)
+			}
 			if err != nil {
 				fmt.Printf("Warning: Failed to download file from pod %s: %v\n", pod.Name, err)
 				continue
@@ -807,6 +879,23 @@ func createStreamingTarGzArchive(ctx context.Context, outputPath string, capture
 	return nil
 }
 
+// runInterruptible runs a cluster download whose context is cancelled by Ctrl+C or SIGTERM instead of the CLI being
+// killed, so the download pod is still deleted. An interrupted download fails even if it finished. After the first
+// signal, the default handling is restored, so a second Ctrl+C ends the CLI right away.
+func runInterruptible(download func(ctx context.Context) error) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
+
+	if err := download(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("download interrupted: %w", err)
+	}
+	return nil
+}
+
 func NewDownloadSubCommand() *cobra.Command {
 	downloadCapture := &cobra.Command{
 		Use:     "download",
@@ -819,9 +908,6 @@ func NewDownloadSubCommand() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("failed to compose k8s rest config: %w", err)
 			}
-
-			ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM)
-			defer cancel()
 
 			captureNamespace := *opts.Namespace
 			if captureNamespace == "" {
@@ -838,12 +924,15 @@ func NewDownloadSubCommand() *cobra.Command {
 			}
 
 			if captureName != "" {
-				err = downloadFromCluster(ctx, kubeConfig, captureNamespace)
+				err = runInterruptible(func(ctx context.Context) error {
+					return downloadFromCluster(ctx, kubeConfig, captureNamespace)
+				})
 				if err != nil {
 					return err
 				}
 			}
 
+			// Blob downloads create no pod, so they keep the default signal handling.
 			if blobURL != "" {
 				err = downloadFromBlob()
 				if err != nil {
@@ -852,7 +941,9 @@ func NewDownloadSubCommand() *cobra.Command {
 			}
 
 			if downloadAll {
-				err = downloadAllCaptures(ctx, kubeConfig, captureNamespace)
+				err = runInterruptible(func(ctx context.Context) error {
+					return downloadAllCaptures(ctx, kubeConfig, captureNamespace)
+				})
 				if err != nil {
 					return err
 				}

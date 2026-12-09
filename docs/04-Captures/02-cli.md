@@ -519,6 +519,10 @@ kubectl retina capture download --all --all-namespaces
 
 By default, files are downloaded to the current directory.
 
+To read a capture file, the command creates a temporary pod on the node where the file is. The pod mounts the host path base directory read-only. On Linux nodes, it also runs without any Linux capabilities and with a read-only root filesystem. The command deletes the pod once the file is read, or as soon as the download fails or is interrupted (for example with Ctrl+C). If the command ends before it can delete the pod, the pod stops on its own after 30 minutes, and stays listed as `Failed` until you delete it.
+
+An interrupted download exits with an error. With `--all`, the archive it was writing is left incomplete, so delete it.
+
 #### Download from Blob Storage
 
 Download capture files from Azure Blob Storage using a Blob URL (requires Read/List permissions):
