@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/storage"
 	"github.com/spf13/cobra"
@@ -24,10 +25,14 @@ import (
 	pkgcapture "github.com/microsoft/retina/pkg/capture"
 	captureConstants "github.com/microsoft/retina/pkg/capture/constants"
 	"github.com/microsoft/retina/pkg/label"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
 )
@@ -1080,6 +1085,385 @@ func TestDownloadServiceMethods(t *testing.T) {
 			t.Errorf("Expected pod phase Running, got: %s", readyPod.Status.Phase)
 		}
 	})
+}
+
+// The download pod can only read the host mount, and is bounded in time even if the CLI never deletes it.
+func TestDownloadPodIsRestricted(t *testing.T) {
+	cases := []struct {
+		name          string
+		node          *corev1.Node
+		wantKeepAlive string
+		wantLinuxSC   bool
+	}{
+		{name: "linux", node: NewLinuxNode("node"), wantKeepAlive: "sleep 1800", wantLinuxSC: true},
+		// The Linux security settings don't apply to Windows containers.
+		{name: "windows", node: NewWindowsNode("node"), wantKeepAlive: "ping -n 1801 "},
+	}
+
+	for i := range cases {
+		tt := &cases[i]
+		t.Run(tt.name, func(t *testing.T) {
+			service := NewDownloadService(newDownloadKubeClient([]runtime.Object{tt.node}), &rest.Config{}, "test-namespace", testHostPathBaseDir)
+			downloadCmd, err := getDownloadCmd(tt.node, testHostPathBaseDir, testCapture, testHostPathBaseDir)
+			require.NoError(t, err)
+
+			pod, err := service.createDownloadPod(context.Background(), "node", testCapture, downloadCmd)
+			require.NoError(t, err)
+
+			require.Equal(t, int64(downloadPodMaxLifetimeSeconds), *pod.Spec.ActiveDeadlineSeconds)
+			require.Equal(t, int64(0), *pod.Spec.TerminationGracePeriodSeconds)
+			require.False(t, *pod.Spec.AutomountServiceAccountToken)
+			require.Equal(t, corev1.HostPathDirectory, *pod.Spec.Volumes[0].HostPath.Type, "nothing may be created on the node")
+
+			container := pod.Spec.Containers[0]
+			require.True(t, container.VolumeMounts[0].ReadOnly)
+			require.Contains(t, strings.Join(container.Command, " "), tt.wantKeepAlive)
+
+			if !tt.wantLinuxSC {
+				require.Nil(t, container.SecurityContext)
+				return
+			}
+			sc := container.SecurityContext
+			require.NotNil(t, sc)
+			require.False(t, *sc.AllowPrivilegeEscalation)
+			require.False(t, *sc.Privileged)
+			require.True(t, *sc.ReadOnlyRootFilesystem)
+			require.Equal(t, []corev1.Capability{"ALL"}, sc.Capabilities.Drop)
+			require.Empty(t, sc.Capabilities.Add)
+			require.Equal(t, corev1.SeccompProfileTypeRuntimeDefault, sc.SeccompProfile.Type)
+		})
+	}
+}
+
+// podCtxRecorder records the context passed to each pod Create and Delete. The fake clientset ignores contexts, so
+// this is how the tests see which requests still run after a cancellation, and how long they may take. onCreate,
+// when set, runs before a Create is recorded, e.g. to send a Ctrl+C while the request is in flight.
+type podCtxRecorder struct {
+	kubernetes.Interface
+	onCreate func()
+	creates  []requestCtx
+	deletes  []requestCtx
+}
+
+// requestCtx describes a request's context when the request was made.
+type requestCtx struct {
+	err error
+	// bounded is whether the request had to end within downloadPodRequestTimeout.
+	bounded bool
+}
+
+func newRequestCtx(ctx context.Context) requestCtx {
+	deadline, ok := ctx.Deadline()
+	return requestCtx{err: ctx.Err(), bounded: ok && time.Until(deadline) <= downloadPodRequestTimeout}
+}
+
+func (r *podCtxRecorder) CoreV1() typedcorev1.CoreV1Interface {
+	return &coreV1CtxRecorder{CoreV1Interface: r.Interface.CoreV1(), r: r}
+}
+
+type coreV1CtxRecorder struct {
+	typedcorev1.CoreV1Interface
+	r *podCtxRecorder
+}
+
+func (c *coreV1CtxRecorder) Pods(namespace string) typedcorev1.PodInterface {
+	return &podsCtxRecorder{PodInterface: c.CoreV1Interface.Pods(namespace), r: c.r}
+}
+
+type podsCtxRecorder struct {
+	typedcorev1.PodInterface
+	r *podCtxRecorder
+}
+
+func (p *podsCtxRecorder) Create(ctx context.Context, pod *corev1.Pod, opts metav1.CreateOptions) (*corev1.Pod, error) {
+	if p.r.onCreate != nil {
+		p.r.onCreate()
+	}
+	p.r.creates = append(p.r.creates, newRequestCtx(ctx))
+	created, err := p.PodInterface.Create(ctx, pod, opts)
+	if err != nil {
+		return nil, fmt.Errorf("creating pod: %w", err)
+	}
+	return created, nil
+}
+
+func (p *podsCtxRecorder) Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error {
+	p.r.deletes = append(p.r.deletes, newRequestCtx(ctx))
+	if err := p.PodInterface.Delete(ctx, name, opts); err != nil {
+		return fmt.Errorf("deleting pod: %w", err)
+	}
+	return nil
+}
+
+var errExecFailed = errors.New("exec failed")
+
+// Once the download pod is created, it's deleted whatever happens next, with a context that isn't cancelled.
+func TestDownloadFileContentAlwaysDeletesDownloadPod(t *testing.T) {
+	const content = "capture-bytes"
+	// execWith answers the file check with the "exists" marker and hands the file read to read.
+	execWith := func(read func(ctx context.Context, cancel context.CancelFunc) (string, error)) func(context.CancelFunc) func(context.Context, *corev1.Pod, []string) (string, error) {
+		return func(cancel context.CancelFunc) func(context.Context, *corev1.Pod, []string) (string, error) {
+			return func(ctx context.Context, _ *corev1.Pod, command []string) (string, error) {
+				if command[0] != "cat" {
+					return fileExistsMarker, nil
+				}
+				return read(ctx, cancel)
+			}
+		}
+	}
+
+	cases := []struct {
+		name     string
+		podPhase corev1.PodPhase
+		// cancelFirst cancels before the download starts; cancelOnCreate while the pod is being created.
+		cancelFirst    bool
+		cancelOnCreate bool
+		exec           func(context.CancelFunc) func(context.Context, *corev1.Pod, []string) (string, error)
+		wantErr        error
+		wantMsg        string
+		wantContent    string
+		wantNoPod      bool
+		// wantWithin, when set, is how quickly DownloadFileContent must return.
+		wantWithin time.Duration
+	}{
+		{name: "pod fails to start", podPhase: corev1.PodFailed, wantErr: ErrFailedToCreateDownloadPod},
+		{name: "context cancelled before the pod is created", cancelFirst: true, wantErr: context.Canceled, wantNoPod: true},
+		{
+			// The create request still completes, so the pod is known and deleted; the readiness wait stops right away.
+			name:           "context cancelled while the pod is created",
+			podPhase:       corev1.PodPending,
+			cancelOnCreate: true,
+			wantErr:        context.Canceled,
+			wantMsg:        "waiting for download pod",
+			wantWithin:     time.Second,
+		},
+		{
+			name:     "reading the file fails",
+			podPhase: corev1.PodRunning,
+			exec: execWith(func(context.Context, context.CancelFunc) (string, error) {
+				return "", errExecFailed
+			}),
+			wantErr: ErrExecFileDownload,
+		},
+		{
+			name:     "context cancelled while reading the file",
+			podPhase: corev1.PodRunning,
+			exec: execWith(func(ctx context.Context, cancel context.CancelFunc) (string, error) {
+				cancel()
+				return "", ctx.Err()
+			}),
+			wantErr: context.Canceled,
+		},
+		{
+			// On the last attempt no retry wait follows, so the interrupt must be noticed right after the check, not
+			// reported as a missing file.
+			name:     "context cancelled during the last file check",
+			podPhase: corev1.PodRunning,
+			exec: func(cancel context.CancelFunc) func(context.Context, *corev1.Pod, []string) (string, error) {
+				var checks int
+				return func(context.Context, *corev1.Pod, []string) (string, error) {
+					checks++
+					if checks == 3 {
+						cancel()
+					}
+					return "", nil
+				}
+			},
+			wantErr: context.Canceled,
+			wantMsg: "checking ",
+		},
+		{
+			// The file check retries after 2 s and 4 s; an interrupt must not wait for them.
+			name:     "context cancelled while waiting to retry the file check",
+			podPhase: corev1.PodRunning,
+			exec: func(cancel context.CancelFunc) func(context.Context, *corev1.Pod, []string) (string, error) {
+				return func(context.Context, *corev1.Pod, []string) (string, error) {
+					time.AfterFunc(100*time.Millisecond, cancel)
+					return "", nil
+				}
+			},
+			wantErr: context.Canceled,
+			wantMsg: "checking ",
+			// Measured from the pod being ready (about 1 s into the readiness poll).
+			wantWithin: time.Second + 1900*time.Millisecond,
+		},
+		{
+			name:     "download succeeds",
+			podPhase: corev1.PodRunning,
+			exec: execWith(func(context.Context, context.CancelFunc) (string, error) {
+				return content, nil
+			}),
+			wantContent: content,
+		},
+	}
+
+	for i := range cases {
+		tt := &cases[i]
+		t.Run(tt.name, func(t *testing.T) {
+			kubeClient := fake.NewClientset(NewLinuxNode("node"))
+			kubeClient.PrependReactor("create", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				pod := action.(clienttesting.CreateAction).GetObject().(*corev1.Pod)
+				pod.Status.Phase = tt.podPhase
+				return false, pod, nil
+			})
+			recorder := &podCtxRecorder{Interface: kubeClient}
+			service := NewDownloadService(recorder, &rest.Config{}, "test-namespace", testHostPathBaseDir)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tt.cancelFirst {
+				cancel()
+			}
+			if tt.cancelOnCreate {
+				recorder.onCreate = cancel
+			}
+			if tt.exec != nil {
+				service.execInPod = tt.exec(cancel)
+			}
+
+			start := time.Now()
+			got, err := service.DownloadFileContent(ctx, "node", testHostPathBaseDir, testFile, testCapture)
+			if tt.wantWithin > 0 {
+				require.Less(t, time.Since(start), tt.wantWithin)
+			}
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				if tt.wantMsg != "" {
+					require.ErrorContains(t, err, tt.wantMsg)
+				}
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tt.wantContent, string(got))
+			}
+
+			if tt.wantNoPod {
+				require.Empty(t, recorder.creates, "no pod may be created after a cancellation")
+				require.Empty(t, recorder.deletes)
+				return
+			}
+			// Neither request is cut short by a cancellation, but each must end within downloadPodRequestTimeout.
+			liveAndBounded := []requestCtx{{bounded: true}}
+			require.Equal(t, liveAndBounded, recorder.creates, "exactly one create, with a live and bounded context")
+
+			pods, listErr := kubeClient.CoreV1().Pods("test-namespace").List(context.Background(), metav1.ListOptions{})
+			require.NoError(t, listErr)
+			require.Empty(t, pods.Items, "the download pod must be deleted")
+
+			require.Equal(t, liveAndBounded, recorder.deletes, "exactly one delete, with a live and bounded context")
+			for _, action := range kubeClient.Actions() {
+				if del, ok := action.(clienttesting.DeleteAction); ok && action.GetResource().Resource == "pods" {
+					require.Equal(t, int64(1), *del.GetDeleteOptions().GracePeriodSeconds)
+				}
+			}
+		})
+	}
+}
+
+var errDeleteForbidden = errors.New("forbidden")
+
+// A failed delete is reported (the pod stops at its deadline); a pod that's already gone isn't an error.
+func TestDeleteDownloadPodReportsFailures(t *testing.T) {
+	cases := []struct {
+		name      string
+		deleteErr error
+		wantWarn  bool
+	}{
+		{name: "deleted"},
+		{name: "already gone", deleteErr: apierrors.NewNotFound(corev1.Resource("pods"), "p")},
+		{name: "delete fails", deleteErr: errDeleteForbidden, wantWarn: true},
+	}
+
+	for i := range cases {
+		tt := &cases[i]
+		t.Run(tt.name, func(t *testing.T) {
+			logs := observeLogs(t)
+			kubeClient := fake.NewClientset()
+			kubeClient.PrependReactor("delete", "pods", func(clienttesting.Action) (bool, runtime.Object, error) {
+				return true, nil, tt.deleteErr
+			})
+			service := NewDownloadService(kubeClient, &rest.Config{}, "test-namespace", testHostPathBaseDir)
+
+			service.deleteDownloadPod(context.Background(), "p")
+
+			warnings := logs.FilterMessage("Failed to delete download pod; it stops at its deadline").All()
+			if !tt.wantWarn {
+				require.Empty(t, warnings)
+				return
+			}
+			require.Len(t, warnings, 1)
+			require.Equal(t, "p", warnings[0].ContextMap()["name"])
+		})
+	}
+}
+
+// After an interrupt, "download --all" stops instead of trying (and warning about) every remaining capture.
+func TestCreateStreamingTarGzArchiveStopsWhenInterrupted(t *testing.T) {
+	originalBaseDir := opts.hostPathBaseDir
+	opts.hostPathBaseDir = testHostPathBaseDir
+	t.Cleanup(func() { opts.hostPathBaseDir = originalBaseDir })
+
+	newClient := func(captureNames ...string) *fake.Clientset {
+		objects := make([]runtime.Object, 0, 1+len(captureNames))
+		objects = append(objects, NewLinuxNode("node"))
+		for _, name := range captureNames {
+			objects = append(objects, NewCapturePodsWithStatus(name, "ns", "node", corev1.PodSucceeded))
+		}
+		return fake.NewClientset(objects...)
+	}
+	downloadPodCreates := func(kubeClient *fake.Clientset) int {
+		var n int
+		for _, action := range kubeClient.Actions() {
+			if _, ok := action.(clienttesting.CreateAction); ok && action.GetResource().Resource == "pods" {
+				n++
+			}
+		}
+		return n
+	}
+
+	t.Run("interrupted while listing a capture's pods", func(t *testing.T) {
+		kubeClient := newClient("capture-a", "capture-b")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		kubeClient.PrependReactor("list", "pods", func(clienttesting.Action) (bool, runtime.Object, error) {
+			cancel()
+			return true, nil, context.Canceled
+		})
+		captures := map[Key][]batchv1.Job{
+			{Name: "capture-a", Namespace: "ns"}: nil,
+			{Name: "capture-b", Namespace: "ns"}: nil,
+		}
+
+		archive := filepath.Join(t.TempDir(), "all.tar.gz")
+		err := createStreamingTarGzArchive(ctx, archive, captures, kubeClient, &rest.Config{})
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorContains(t, err, archive+" is incomplete")
+		require.Zero(t, downloadPodCreates(kubeClient))
+	})
+
+	t.Run("interrupted during the first download", func(t *testing.T) {
+		kubeClient := newClient("capture-a")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// Ctrl+C right after the first download pod is created.
+		kubeClient.PrependReactor("create", "pods", func(clienttesting.Action) (bool, runtime.Object, error) {
+			cancel()
+			return false, nil, nil
+		})
+
+		// One capture, so that skipping the failed file and finishing would return no error.
+		captures := map[Key][]batchv1.Job{{Name: "capture-a", Namespace: "ns"}: nil}
+		archive := filepath.Join(t.TempDir(), "all.tar.gz")
+		err := createStreamingTarGzArchive(ctx, archive, captures, kubeClient, &rest.Config{})
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorContains(t, err, archive+" is incomplete")
+		require.Equal(t, 1, downloadPodCreates(kubeClient))
+	})
+}
+
+// A cluster download that isn't interrupted returns its own result.
+func TestRunInterruptibleReturnsTheDownloadResult(t *testing.T) {
+	require.NoError(t, runInterruptible(func(context.Context) error { return nil }))
+	require.ErrorIs(t, runInterruptible(func(context.Context) error { return errExecFailed }), errExecFailed)
 }
 
 func TestDownloadServiceErrorHandling(t *testing.T) {
