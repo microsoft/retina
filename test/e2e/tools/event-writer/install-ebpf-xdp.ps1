@@ -471,7 +471,7 @@ Function Install-eBPF
    {
       $isSuccess = $false
       Write-Host "EBPF install failed : $_"
-      Uninstall-eBPF
+      Uninstall-eBPF | Out-Null
    }
 
    Return $isSuccess
@@ -669,9 +669,9 @@ Function Install-XDP
          $xdpCert = (Get-AuthenticodeSignature $xdpSys.FullName).SignerCertificate
          If($null -ne $xdpCert) {
             $xdpCertPath = "$LocalPath\xdp.cer"
-            Export-Certificate -Cert $xdpCert -FilePath $xdpCertPath -Type CERT -Force
-            certutil -f -addstore Root $xdpCertPath
-            certutil -f -addstore TrustedPublisher $xdpCertPath
+            Export-Certificate -Cert $xdpCert -FilePath $xdpCertPath -Type CERT -Force | Out-Null
+            certutil -f -addstore Root $xdpCertPath | Out-Host
+            certutil -f -addstore TrustedPublisher $xdpCertPath | Out-Host
             Remove-Item -Path $xdpCertPath -Force
          } Else {
             Write-Warning "xdp.sys is not signed, skipping certificate trust"
@@ -680,12 +680,15 @@ Function Install-XDP
          Write-Warning "xdp.sys not found in the runtime package, skipping certificate trust"
       }
 
-      & $xdpSetupScript.FullName -Install xdp
-      & $xdpSetupScript.FullName -Install xdpebpf
+      # Out-Host keeps the tools' output in the logs but out of the return value. Anything else
+      # written to the output stream would be returned with $isSuccess, and a multi-element result
+      # is always truthy, so the caller's If(-Not (Install-XDP)) would never see a failure.
+      & $xdpSetupScript.FullName -Install xdp | Out-Host
+      & $xdpSetupScript.FullName -Install xdpebpf | Out-Host
 
-      reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\xdp\Parameters" /v XdpEbpfEnabled /d 1 /t REG_DWORD /f
-      net.exe stop xdp
-      net.exe start xdp
+      reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\xdp\Parameters" /v XdpEbpfEnabled /d 1 /t REG_DWORD /f | Out-Host
+      net.exe stop xdp | Out-Host
+      net.exe start xdp | Out-Host
 
       If(-Not (Assert-SoftwareInstalled -ServiceName:'XDP' -Silent)) {
          Throw
@@ -696,7 +699,7 @@ Function Install-XDP
    {
       $isSuccess = $false
       Write-Host "XDP install failed : $_"
-      Uninstall-XDP
+      Uninstall-XDP | Out-Null
    }
 
    Return $isSuccess
