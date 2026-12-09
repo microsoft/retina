@@ -3,7 +3,12 @@
 # This script performs Windows node setup required for Retina e2e tests.
 
 # Version configuration
-$Script:eBPFVersion = "1.1.0"
+# These versions are only installed on Windows Server 2022. Windows Server 2025 node images already
+# ship eBPF for Windows 1.5.0, so Enable-PreinstalledEbpfXdp just starts it.
+# Keep eBPFVersion in line with the eBPF SDK the event writer is built against (packages.config,
+# event_writer.vcxproj, ebpfVersion in .azure-pipelines/ci.yml and EBPF_VERSION in
+# .github/workflows/e2e-test-event-writer.yml), so every node runs the runtime the driver was built for.
+$Script:eBPFVersion = "1.5.0"
 $Script:RetinaEbpfAPIVersion = "1.6.0"
 $Script:XDPRuntimeVersion = "1.3.0"
 
@@ -439,7 +444,7 @@ Function Install-eBPF
 
       Write-Host 'Installing extended Berkley Packet Filter for Windows'
       # Download eBPF-for-Windows.
-      $packageEbpfUrl  = "https://github.com/microsoft/ebpf-for-windows/releases/download/Release-v$Script:eBPFVersion/ebpf-for-windows.x64.$Script:eBPFVersion.msi"
+      $packageEbpfUrl  = "https://github.com/microsoft/ebpf-for-windows/releases/download/v$Script:eBPFVersion/ebpf-for-windows.x64.$Script:eBPFVersion.msi"
       Invoke-WebRequest -Uri $packageEbpfUrl -OutFile "$LocalPath\ebpf-for-windows.x64.$Script:eBPFVersion.msi"
 
       Start-Process -FilePath "$($env:WinDir)\System32\MSIExec.exe" -ArgumentList @("/i", "$LocalPath\ebpf-for-windows.x64.$Script:eBPFVersion.msi", "/qn", "INSTALLFOLDER=`"$($env:ProgramFiles)\ebpf-for-windows`"", "ADDLOCAL=eBPF_Runtime_Components") -PassThru | Wait-Process
@@ -466,7 +471,7 @@ Function Install-eBPF
    {
       $isSuccess = $false
       Write-Host "EBPF install failed : $_"
-      Uninstall-eBPF
+      Uninstall-eBPF | Out-Null
    }
 
    Return $isSuccess
@@ -664,9 +669,9 @@ Function Install-XDP
          $xdpCert = (Get-AuthenticodeSignature $xdpSys.FullName).SignerCertificate
          If($null -ne $xdpCert) {
             $xdpCertPath = "$LocalPath\xdp.cer"
-            Export-Certificate -Cert $xdpCert -FilePath $xdpCertPath -Type CERT -Force
-            certutil -f -addstore Root $xdpCertPath
-            certutil -f -addstore TrustedPublisher $xdpCertPath
+            Export-Certificate -Cert $xdpCert -FilePath $xdpCertPath -Type CERT -Force | Out-Null
+            certutil -f -addstore Root $xdpCertPath | Out-Host
+            certutil -f -addstore TrustedPublisher $xdpCertPath | Out-Host
             Remove-Item -Path $xdpCertPath -Force
          } Else {
             Write-Warning "xdp.sys is not signed, skipping certificate trust"
@@ -675,12 +680,15 @@ Function Install-XDP
          Write-Warning "xdp.sys not found in the runtime package, skipping certificate trust"
       }
 
-      & $xdpSetupScript.FullName -Install xdp
-      & $xdpSetupScript.FullName -Install xdpebpf
+      # Out-Host keeps the tools' output in the logs but out of the return value. Anything else
+      # written to the output stream would be returned with $isSuccess, and a multi-element result
+      # is always truthy, so the caller's If(-Not (Install-XDP)) would never see a failure.
+      & $xdpSetupScript.FullName -Install xdp | Out-Host
+      & $xdpSetupScript.FullName -Install xdpebpf | Out-Host
 
-      reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\xdp\Parameters" /v XdpEbpfEnabled /d 1 /t REG_DWORD /f
-      net.exe stop xdp
-      net.exe start xdp
+      reg.exe add "HKLM\SYSTEM\CurrentControlSet\Services\xdp\Parameters" /v XdpEbpfEnabled /d 1 /t REG_DWORD /f | Out-Host
+      net.exe stop xdp | Out-Host
+      net.exe start xdp | Out-Host
 
       If(-Not (Assert-SoftwareInstalled -ServiceName:'XDP' -Silent)) {
          Throw
@@ -691,10 +699,54 @@ Function Install-XDP
    {
       $isSuccess = $false
       Write-Host "XDP install failed : $_"
-      Uninstall-XDP
+      Uninstall-XDP | Out-Null
    }
 
    Return $isSuccess
+}
+
+<#
+ .Name
+   Enable-PreinstalledEbpfXdp
+
+ .Synopsis
+   Starts the eBPF and XDP for Windows drivers that ship with AKS Windows Server 2025 node images.
+
+ .Description
+   Why WS2025 does not use Install-eBPF, Install-XDP, Install-VCRuntime and Install-RetinaEbpfAPI:
+   AKS Windows Server 2025 images already include eBPF for Windows (1.5.0), XDP, the VC++ runtime
+   and retinaebpfapi.dll, but leave the driver services disabled unless Windows Cilium Networking
+   is enabled on the cluster. Installing the eBPF MSI over that is unnecessary, and does not work to
+   recreate the drivers: the MSI only creates the driver services on a fresh install, not on repair.
+   WS2022 images ship none of this, so they still use the Install-* functions.
+
+   The image's eBPF version matches the one the event writer is built against and that WS2022
+   installs ($Script:eBPFVersion), so it is enough to start what the image already has.
+
+   Returns TRUE once the services are running and EbpfApi.dll is available in System32.
+#>
+Function Enable-PreinstalledEbpfXdp
+{
+   Try
+   {
+      # The services are Stopped and Disabled in the node image. Manual is enough: the container
+      # starts them itself, and runs again (and restarts them) after every node reboot.
+      ForEach($name in @('eBPFCore', 'NetEbpfExt', 'XDP', 'eBPFSvc'))
+      {
+         Set-Service -Name $name -StartupType Manual -ErrorAction Stop
+         Start-Service -Name $name -ErrorAction Stop
+      }
+
+      # The image only has EbpfApi.dll under Program Files. retinaebpfapi.dll looks for it in System32.
+      Copy-Item -Path "$($env:ProgramFiles)\ebpf-for-windows\EbpfApi.dll" -Destination "$($env:WinDir)\System32\EbpfApi.dll" -Force -ErrorAction Stop
+   }
+   Catch
+   {
+      Write-Error -Message:"Failed to enable the preinstalled eBPF and XDP for Windows: $_"
+      Return $false
+   }
+
+   Return $true
 }
 
 <#
@@ -739,7 +791,9 @@ Function Install-EbpfXdp
    
       If ($null -eq $existing) {
          Write-Host "CiliumOnWindows not found, creating it"
-         New-ItemProperty -Path $hnsPath -Name $valueName -PropertyType DWORD -Value 1 -Force
+         # Out-Null matters: any output here would be returned from this function together with
+         # $true/$false, and the caller's If(-Not (Install-EbpfXdp)) would then never see a failure.
+         New-ItemProperty -Path $hnsPath -Name $valueName -PropertyType DWORD -Value 1 -Force | Out-Null
       } else {
          If ($existing.CiliumOnWindows -ne 1) {
             Write-Host "Setting CiliumOnWindows to 1"
@@ -747,13 +801,23 @@ Function Install-EbpfXdp
          }
       }
 
-      If(-Not (Install-eBPF)) {Throw}
+      # Build 26100 is Windows Server 2025. Its node image already has eBPF and XDP, which only
+      # need enabling. Older builds (WS2022, build 20348) have nothing installed, so install it all.
+      If((Get-CimInstance Win32_OperatingSystem).BuildNumber -ge 26100)
+      {
+         If(-Not (Enable-PreinstalledEbpfXdp)) {Throw}
+      }
+      Else
+      {
+         # The VC++ runtime must come first: XDP's native tooling fails to load without it.
+         If(-Not (Install-VCRuntime)) {Throw}
 
-      If(-Not (Install-XDP)) {Throw}
+         If(-Not (Install-eBPF)) {Throw}
 
-      If(-Not (Install-VCRuntime)) {Throw}
+         If(-Not (Install-XDP)) {Throw}
 
-      If(-Not (Install-RetinaEbpfAPI)) {Throw}
+         If(-Not (Install-RetinaEbpfAPI)) {Throw}
+      }
 
       Write-Host 'eBPF and XDP for Windows is installed successfully'
       write-Host 'Create the probe ready file'
