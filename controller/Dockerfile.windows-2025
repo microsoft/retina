@@ -1,6 +1,6 @@
 # pinned base image
 # skopeo inspect docker://mcr.microsoft.com/windows/servercore:ltsc2025  --override-os windows --format "{{.Name}}@{{.Digest}}"
-FROM mcr.microsoft.com/windows/servercore:ltsc2025@sha256:a43c2d41a3d6e940dec865731e2f5db5c3e03f705f5300ef0b5817d3e01ecfb1 AS ltsc2025
+FROM mcr.microsoft.com/windows/servercore:ltsc2025@sha256:38d61956eefb7902210f85f77ccb4b5f8a9d31ee31dba75191db0207a3ba2e55 AS ltsc2025
 
 FROM ltsc2025 AS agent-win
 ARG GOARCH=amd64 # default to amd64
