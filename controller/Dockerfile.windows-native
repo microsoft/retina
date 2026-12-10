@@ -4,7 +4,7 @@
 # Maybe one day: https://github.com/moby/buildkit/issues/616
 ARG BUILDER_IMAGE
 # skopeo inspect docker://mcr.microsoft.com/oss/go/microsoft/golang:1.26.10-1-windowsservercore-ltsc2022 --override-os windows --format "{{.Name}}@{{.Digest}}"
-FROM --platform=windows/amd64 mcr.microsoft.com/oss/go/microsoft/golang:1.27.4-1-windowsservercore-ltsc2022@sha256:6554637ecf89ab668025dc0b9bc51190738d30ac69af214ef945e9b0e288579f AS builder
+FROM --platform=windows/amd64 mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1-windowsservercore-ltsc2022@sha256:5ac444f2c24dd3574d4ea6cddd0d668e6cb30c176cada790cade2bd6765ed7e7 AS builder
 WORKDIR C:\\retina
 COPY go.mod .
 COPY go.sum .
