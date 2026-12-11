@@ -22,8 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 
-	identitykey "github.com/cilium/cilium/pkg/identity/key"
 	"github.com/cilium/cilium/pkg/k8s"
+	ciliumio "github.com/cilium/cilium/pkg/k8s/apis/cilium.io"
 	ciliumv2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
 	k8sClient "github.com/cilium/cilium/pkg/k8s/client"
 	"github.com/cilium/cilium/pkg/k8s/client/clientset/versioned"
@@ -31,6 +31,8 @@ import (
 	slim_corev1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/api/core/v1"
 	slim_clientset "github.com/cilium/cilium/pkg/k8s/slim/k8s/client/clientset/versioned"
 	"github.com/cilium/cilium/pkg/labels"
+	"github.com/cilium/cilium/pkg/labelsfilter"
+	ciliumtypes "github.com/cilium/cilium/pkg/types"
 	"github.com/cilium/hive/cell"
 	"github.com/cilium/workerpool"
 	retinalog "github.com/microsoft/retina/pkg/log"
@@ -363,7 +365,11 @@ func (r *endpointReconciler) ReconcilePodsInNamespace(ctx context.Context, names
 		newPEP := pod.deepCopy()
 		endpointsLabels, err := r.ciliumEndpointsLabels(ctx, pod.podObj)
 		if err != nil {
-			r.l.Error("failed to get pod labels", "error", err, "podKey", podKey.String())
+			if errors.Is(err, ErrIdentityNotFound) {
+				r.l.Debug("assigned identity not found for pod in namespace", "error", err, "podKey", podKey.String())
+			} else {
+				r.l.Error("failed to get pod labels", "error", err, "podKey", podKey.String())
+			}
 			errs = append(errs, errors.Wrapf(err, "failed to get labels for pod %s", podKey.String()))
 			continue
 		}
@@ -799,30 +805,87 @@ func (r *endpointReconciler) ciliumEndpointsLabels(ctx context.Context, pod *sli
 		}
 		r.store.AddNamespace(ns)
 	}
-	_, ciliumLabels := k8s.GetPodMetadata(slog.Default(), ns, pod)
-	if err != nil {
-		r.l.Error("failed to get pod metadata",
-			"error", err,
-			"podKey", pod.Name,
-			"ns", pod.Namespace,
-		)
-		return nil, errors.Wrap(err, "failed to get pod metadata")
-	}
-	var lbls labels.Labels
+	namedPorts, ciliumLabels := k8s.GetPodMetadata(slog.Default(), ns, pod)
 	if r.cfg.ReuseOperatorIdentities {
-		// Same key as cilium-operator's CID controller, so the identity it created is found.
-		lbls = identitykey.GetCIDKeyFromLabels(ciliumLabels, labels.LabelSourceK8s).Labels()
-	} else {
-		lbls = make(labels.Labels, len(ciliumLabels))
-		for k, v := range ciliumLabels {
-			lbls[k] = labels.Label{
-				Key:    k,
-				Value:  v,
-				Source: labels.LabelSourceK8s,
-			}
+		return r.operatorIdentityLabels(ctx, pod, namedPorts, ciliumLabels)
+	}
+	lbls := make(labels.Labels, len(ciliumLabels))
+	for k, v := range ciliumLabels {
+		lbls[k] = labels.Label{
+			Key:    k,
+			Value:  v,
+			Source: labels.LabelSourceK8s,
 		}
 	}
 	return lbls, nil
+}
+
+// operatorIdentityLabels returns the same identity key as cilium-operator's GetCIDKeyForPod, so the
+// identity it created is found. A new pod gets generated named-port labels from its spec. A pod that
+// already has an identity keeps that identity's named-port labels, which also covers identities created
+// before cilium-operator added named-port labels.
+func (r *endpointReconciler) operatorIdentityLabels(
+	ctx context.Context,
+	pod *slim_corev1.Pod,
+	namedPorts ciliumtypes.NamedPortMap,
+	ciliumLabels map[string]string,
+) (labels.Labels, error) {
+	lbls := labels.Map2Labels(ciliumLabels, labels.LabelSourceK8s)
+
+	assignedID, err := r.assignedIdentityID(ctx, pod)
+	if err != nil {
+		return nil, err
+	}
+	if assignedID == 0 {
+		for _, lbl := range k8s.NamedPortsIdentityLabels(namedPorts) {
+			lbls[lbl.Key] = lbl
+		}
+	} else {
+		assignedLabels, err := r.identityManager.LookupIdentityLabels(ctx, assignedID)
+		if err != nil {
+			return nil, errors.Wrapf(err, "failed to get assigned identity %d", assignedID)
+		}
+		for _, lbl := range assignedLabels {
+			if lbl.Source == labels.LabelSourceGenerated && ciliumio.IsNamedPortsIdentityLabelName(lbl.Key) {
+				lbls[lbl.Key] = lbl
+			}
+		}
+	}
+
+	idLabels, _ := labelsfilter.Filter(lbls)
+	return idLabels, nil
+}
+
+// assignedIdentityID returns the identity recorded for this pod instance, or 0 for a new pod.
+// Like cilium-operator, an endpoint owned by a different pod UID is not this pod's.
+func (r *endpointReconciler) assignedIdentityID(ctx context.Context, pod *slim_corev1.Pod) (int64, error) {
+	key := resource.Key{Namespace: pod.Namespace, Name: pod.Name}
+	if pep, ok := r.store.GetPod(key); ok {
+		if pod.UID != "" && pep.uid != pod.UID {
+			return 0, nil
+		}
+		if pep.identityID != 0 {
+			return pep.identityID, nil
+		}
+	}
+
+	store, err := r.ciliumEndpoints.Store(ctx)
+	if err != nil {
+		return 0, errors.Wrap(err, "failed to get CiliumEndpoint store")
+	}
+	cep, ok, err := store.GetByKey(key)
+	if err != nil {
+		return 0, errors.Wrap(err, "failed to get from CiliumEndpoint store")
+	}
+	if !ok || cep.Status.Identity == nil || cep.Status.Identity.ID == 0 {
+		return 0, nil
+	}
+	for _, owner := range cep.OwnerReferences {
+		if owner.Kind == "Pod" && pod.UID != "" && owner.UID != pod.UID {
+			return 0, nil
+		}
+	}
+	return cep.Status.Identity.ID, nil
 }
 
 // isWindowsNode reports whether the node runs Windows, based on the kubernetes.io/os node label.
