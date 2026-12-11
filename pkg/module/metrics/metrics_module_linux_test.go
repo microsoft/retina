@@ -7,6 +7,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cilium/cilium/pkg/hubble/container"
 	api "github.com/microsoft/retina/crd/api/v1alpha1"
@@ -21,11 +22,120 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"go.uber.org/zap"
+	clocktesting "k8s.io/utils/clock/testing"
 )
 
 const (
 	testCfgFile = "../../config/testwith/config.yaml"
 )
+
+func TestPodDeletionRoutesMetricCleanup(t *testing.T) {
+	_, err := log.SetupZapLogger(log.GetDefaultLogOpts())
+	require.NoError(t, err)
+
+	t.Run("cleans metrics for every collector even when the pod has no IP", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		first := NewMockAdvMetricsInterface(ctrl)
+		second := NewMockAdvMetricsInterface(ctrl)
+		calls := make(chan struct{}, 2)
+		first.EXPECT().DeletePodMetrics("ns", "pod").DoAndReturn(func(string, string) int {
+			calls <- struct{}{}
+			return 2
+		})
+		second.EXPECT().DeletePodMetrics("ns", "pod").DoAndReturn(func(string, string) int {
+			calls <- struct{}{}
+			return 1
+		})
+
+		m := &Module{
+			RWMutex: &sync.RWMutex{},
+			l:       log.Logger().Named("MetricModule"),
+			registry: map[string]AdvMetricsInterface{
+				"first":  first,
+				"second": second,
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		fakeClock := clocktesting.NewFakeClock(time.Unix(1, 0))
+		run := newPodMetricCleanupRun(ctx, fakeClock)
+		m.podMetricCleanup = run
+		m.wg.Add(1)
+		go m.runPodMetricCleanup(run)
+		defer func() {
+			cancel()
+			run.stop()
+			m.wg.Wait()
+		}()
+		pod := common.NewRetinaEndpoint("pod", "ns", nil)
+		m.PodCallBackFn(cache.NewCacheEvent(cache.EventTypePodDeleted, pod))
+		waitForCleanupTimer(t, fakeClock)
+		fakeClock.Step(podMetricCleanupDelay)
+		for range 2 {
+			select {
+			case <-calls:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for metric cleanup")
+			}
+		}
+	})
+
+	t.Run("rejects invalid identity", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		metric := NewMockAdvMetricsInterface(ctrl)
+		m := &Module{
+			RWMutex: &sync.RWMutex{},
+			l:       log.Logger().Named("MetricModule"),
+			registry: map[string]AdvMetricsInterface{
+				podMetricTestRegistryKey: metric,
+			},
+		}
+		m.PodCallBackFn(cache.NewCacheEvent(cache.EventTypePodDeleted, common.NewRetinaEndpoint("", "ns", nil)))
+		m.PodCallBackFn(cache.NewCacheEvent(cache.EventTypePodDeleted, common.NewRetinaEndpoint("pod", "", nil)))
+	})
+
+	t.Run("IP reuse only protects filter cleanup", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		metric := NewMockAdvMetricsInterface(ctrl)
+		daemonCache := cache.NewMockCacheInterface(ctrl)
+		ip := net.IPv4(10, 0, 0, 1)
+		replacement := common.NewRetinaEndpoint("replacement", "ns", &common.IPAddresses{IPv4: ip})
+		cleanupDone := make(chan struct{})
+		metric.EXPECT().DeletePodMetrics("ns", "deleted").DoAndReturn(func(string, string) int {
+			close(cleanupDone)
+			return 1
+		})
+		daemonCache.EXPECT().GetPodByIP(ip.String()).Return(replacement)
+
+		m := &Module{
+			RWMutex:     &sync.RWMutex{},
+			l:           log.Logger().Named("MetricModule"),
+			registry:    map[string]AdvMetricsInterface{podMetricTestRegistryKey: metric},
+			daemonCache: daemonCache,
+			dirtyPods:   common.NewDirtyCache(),
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		fakeClock := clocktesting.NewFakeClock(time.Unix(1, 0))
+		run := newPodMetricCleanupRun(ctx, fakeClock)
+		m.podMetricCleanup = run
+		m.wg.Add(1)
+		go m.runPodMetricCleanup(run)
+		defer func() {
+			cancel()
+			run.stop()
+			m.wg.Wait()
+		}()
+		deleted := common.NewRetinaEndpoint("deleted", "ns", &common.IPAddresses{IPv4: ip})
+		m.PodCallBackFn(cache.NewCacheEvent(cache.EventTypePodDeleted, deleted))
+		assert.Empty(t, m.dirtyPods.GetDeleteList())
+		waitForCleanupTimer(t, fakeClock)
+		fakeClock.Step(podMetricCleanupDelay)
+		select {
+		case <-cleanupDone:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for metric cleanup")
+		}
+	})
+}
 
 func TestAppendIncludeList(t *testing.T) {
 	log.SetupZapLogger(log.GetDefaultLogOpts())
@@ -597,9 +707,11 @@ func TestModule_Reconcile(t *testing.T) {
 		tt.m.enricher = e
 		tt.m.filterManager = fm
 		tt.m.daemonCache = c
+		tt.m.dirtyPods = common.NewDirtyCache()
 		testRing := container.NewRing(container.Capacity1)
 		testRingReader := container.NewRingReader(testRing, 0)
 		p.EXPECT().Subscribe(gomock.Any(), gomock.Any()).Return("test").AnyTimes()
+		p.EXPECT().Unsubscribe(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 		e.EXPECT().ExportReader().AnyTimes().Return(testRingReader)
 
 		if tt.expectNoCalls {
@@ -610,6 +722,10 @@ func TestModule_Reconcile(t *testing.T) {
 		err := tt.m.Reconcile(tt.spec)
 		if err != nil && !tt.expectErr {
 			t.Errorf("unexpected error: %v", err)
+		}
+		if tt.m.ctxCancel != nil {
+			tt.m.ctxCancel()
+			tt.m.wg.Wait()
 		}
 	}
 }

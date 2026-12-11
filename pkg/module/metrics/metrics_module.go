@@ -24,6 +24,8 @@ import (
 	"github.com/microsoft/retina/pkg/pubsub"
 	"github.com/microsoft/retina/pkg/utils"
 	"go.uber.org/zap"
+	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/clock"
 )
 
 const (
@@ -36,6 +38,8 @@ const (
 
 	metricModuleReq filtermanager.Requestor = "metricModule"
 	interval        time.Duration           = 1 * time.Second
+
+	podMetricCleanupDelay = time.Minute
 )
 
 var (
@@ -109,6 +113,73 @@ type Module struct {
 
 	// pubsub subscription uuid
 	pubsubPodSub string
+
+	// podMetricCleanup is the queue owned by the current run. Pubsub callbacks
+	// capture their run directly instead of consulting this field.
+	podMetricCleanup *podMetricCleanupRun
+
+	// podMetricCleanupClock is overridden only by tests.
+	podMetricCleanupClock clock.WithTicker
+}
+
+type podMetricCleanupRequest struct {
+	namespace string
+	podName   string
+	deadline  time.Time
+}
+
+type podMetricCleanupRun struct {
+	ctx   context.Context
+	clock clock.WithTicker
+	queue workqueue.TypedDelayingInterface[*podMetricCleanupRequest]
+
+	mu        sync.Mutex
+	accepting bool
+}
+
+func newPodMetricCleanupRun(ctx context.Context, queueClock clock.WithTicker) *podMetricCleanupRun {
+	if queueClock == nil {
+		queueClock = clock.RealClock{}
+	}
+	return &podMetricCleanupRun{
+		ctx:       ctx,
+		clock:     queueClock,
+		queue:     workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[*podMetricCleanupRequest]{Clock: queueClock}),
+		accepting: true,
+	}
+}
+
+func (r *podMetricCleanupRun) add(namespace, podName string) {
+	request := &podMetricCleanupRequest{
+		namespace: namespace,
+		podName:   podName,
+		deadline:  r.clock.Now().Add(podMetricCleanupDelay),
+	}
+	r.addRequest(request)
+}
+
+func (r *podMetricCleanupRun) addRequest(request *podMetricCleanupRequest) {
+	r.mu.Lock()
+	if !r.accepting || r.ctx.Err() != nil {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
+	r.queue.AddAfter(request, request.deadline.Sub(r.clock.Now()))
+}
+
+func (r *podMetricCleanupRun) begin() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.accepting && r.ctx.Err() == nil
+}
+
+func (r *podMetricCleanupRun) stop() {
+	r.mu.Lock()
+	r.accepting = false
+	r.mu.Unlock()
+	r.queue.ShutDown()
 }
 
 func InitModule(ctx context.Context,
@@ -147,7 +218,19 @@ func (m *Module) Reconcile(spec *api.MetricsSpec) error {
 		return nil
 	}
 
-	if m.isRunning {
+	retainCollectors := m.currentSpec != nil &&
+		validations.MetricsContextOptionsCompare(m.currentSpec.ContextOptions, spec.ContextOptions)
+
+	if retainCollectors {
+		m.l.Info("Reconciling metric module namespaces", zap.Any("namespaces", spec.Namespaces))
+		m.Lock()
+		defer m.Unlock()
+		m.updateNamespaceLists(spec)
+		m.currentSpec = spec
+		return nil
+	}
+
+	if m.ctxCancel != nil {
 		m.l.Warn("Metric module is running. Cannot reconcile.")
 		// need to cancel the current context and create a new one
 
@@ -162,9 +245,7 @@ func (m *Module) Reconcile(spec *api.MetricsSpec) error {
 
 	m.updateNamespaceLists(spec)
 
-	if m.currentSpec == nil || !validations.MetricsContextOptionsCompare(m.currentSpec.ContextOptions, spec.ContextOptions) {
-		m.updateMetricsContexts(spec)
-	}
+	m.updateMetricsContexts(spec)
 
 	m.currentSpec = spec
 
@@ -272,8 +353,17 @@ func (m *Module) run(newCtx context.Context) {
 		return
 	}
 
-	cbFunc := pubsub.CallBackFunc(m.PodCallBackFn)
-	m.pubsubPodSub = m.pubsub.Subscribe(common.PubSubPods, &cbFunc)
+	cleanup := newPodMetricCleanupRun(newCtx, m.podMetricCleanupClock)
+	m.podMetricCleanup = cleanup
+
+	cbFunc := pubsub.CallBackFunc(func(obj interface{}) {
+		m.podCallBackFn(obj, cleanup)
+	})
+	subscriptionID := m.pubsub.Subscribe(common.PubSubPods, &cbFunc)
+	m.pubsubPodSub = subscriptionID
+
+	m.wg.Add(1)
+	go m.runPodMetricCleanup(cleanup)
 
 	m.wg.Add(1)
 	go func() {
@@ -330,7 +420,8 @@ func (m *Module) run(newCtx context.Context) {
 				m.applyDirtyPods()
 			case <-newCtx.Done():
 				m.l.Info("Context cancelled. Exiting.")
-				err := m.pubsub.Unsubscribe(common.PubSubPods, m.pubsubPodSub)
+				cleanup.stop()
+				err := m.pubsub.Unsubscribe(common.PubSubPods, subscriptionID)
 				if err != nil {
 					m.l.Error("Error unsubscribing from pubsub", zap.Error(err))
 				}
@@ -339,6 +430,36 @@ func (m *Module) run(newCtx context.Context) {
 			}
 		}
 	}()
+}
+
+func (m *Module) runPodMetricCleanup(run *podMetricCleanupRun) {
+	defer m.wg.Done()
+	for {
+		request, shutdown := run.queue.Get()
+		if shutdown {
+			return
+		}
+
+		// ShutDown intentionally leaves ready items available from Get. Gate
+		// every scan on this run's state so teardown cannot drain that backlog.
+		if !run.begin() {
+			run.queue.Done(request)
+			return
+		}
+
+		m.RLock()
+		var deleted int
+		for _, metricObj := range m.registry {
+			deleted += metricObj.DeletePodMetrics(request.namespace, request.podName)
+		}
+		m.RUnlock()
+		run.queue.Done(request)
+
+		m.l.Debug("Finished pod metric cleanup",
+			zap.String("namespace", request.namespace),
+			zap.String("pod", request.podName),
+			zap.Int("deleted", deleted))
+	}
 }
 
 func (m *Module) appendIncludeList(namespaces []string) {
@@ -480,6 +601,13 @@ func (m *Module) appendExcludeList(ns []string) {
 }
 
 func (m *Module) PodCallBackFn(obj interface{}) {
+	m.RLock()
+	cleanup := m.podMetricCleanup
+	m.RUnlock()
+	m.podCallBackFn(obj, cleanup)
+}
+
+func (m *Module) podCallBackFn(obj interface{}, cleanup *podMetricCleanupRun) {
 	event := obj.(*cache.CacheEvent)
 	if event == nil {
 		return
@@ -488,6 +616,17 @@ func (m *Module) PodCallBackFn(obj interface{}) {
 	pod := event.Obj.(*common.RetinaEndpoint)
 	if pod == nil {
 		return
+	}
+
+	if event.Type == cache.EventTypePodDeleted {
+		namespace, podName := pod.Namespace(), pod.Name()
+		if namespace == "" || podName == "" {
+			m.l.Debug("Skipping pod metric cleanup for incomplete identity",
+				zap.String("namespace", namespace),
+				zap.String("pod", podName))
+		} else if cleanup != nil {
+			cleanup.add(namespace, podName)
+		}
 	}
 
 	ip, err := pod.PrimaryNetIP()
