@@ -126,6 +126,7 @@ RUN tdnf install -y \
     clang \
     bpftool \
     expat-2.10.0-2.azl3 \
+    libgcc-13.2.0-8.azl3 \
     iproute \
     iptables \
     tcpdump \

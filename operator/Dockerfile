@@ -11,7 +11,7 @@ ARG APP_INSIGHTS_ID
 WORKDIR /workspace
 COPY . .
 
-RUN tdnf install -y jq
+RUN tdnf install -y jq libgcc-13.2.0-8.azl3
 
 # Default linux/architecture.
 ARG GOOS=linux
