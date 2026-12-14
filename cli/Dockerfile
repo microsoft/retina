@@ -33,6 +33,7 @@ FROM mcr.microsoft.com/azurelinux/base/core:3.0.20261207@sha256:3d80808f5246bec3
 # Keep the fixed RPM pin until the base image includes it; verify both architectures before removing.
 RUN tdnf install -y \
     expat-2.10.0-2.azl3 \
+    libgcc-13.2.0-8.azl3 \
     && tdnf clean all
 
 # Target 1: Distroless (secure, minimal)
@@ -56,6 +57,7 @@ FROM mcr.microsoft.com/azurelinux/base/core:3.0.20261207@sha256:3d80808f5246bec3
 # Keep the fixed RPM pin until the base image includes it; verify both architectures before removing.
 RUN tdnf install -y \
     expat-2.10.0-2.azl3 \
+    libgcc-13.2.0-8.azl3 \
     && tdnf clean all
 WORKDIR /
 COPY --from=builder /workspace/kubectl-retina /bin/kubectl-retina

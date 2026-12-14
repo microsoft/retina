@@ -45,6 +45,7 @@ RUN tdnf install -y \
 	jq \
 	ldns-utils \
 	less \
+	libgcc-13.2.0-8.azl3 \
 	nano \
 	net-tools \
 	nftables \
