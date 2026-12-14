@@ -2,19 +2,12 @@
 # its standard library tracks the golang base image instead of the upstream
 # release cadence. Upstream publishes binaries only on tags.
 # skopeo inspect docker://mcr.microsoft.com/oss/go/microsoft/golang:1.26-azurelinux3.0 --format "{{.Name}}@{{.Digest}}"
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.26-azurelinux3.0@sha256:f7943ea3d63774612cf7423c4cb1d7a0a4998235cf58777f302e298becebe60b AS pwru-build
+FROM mcr.microsoft.com/oss/go/microsoft/golang:1.26-azurelinux3.0@sha256:9b42088e5e33b591c3c3b49570c974c9e43aacdb944f41469ae7e1806c289c66 AS pwru-build
 RUN tdnf install -y make git clang llvm gcc glibc-static gawk file flex bison tar diffutils
-# https://github.com/cilium/pwru/releases/tag/v1.0.12
-ARG PWRU_COMMIT=f1d6cf8898953ac1560401e181f3ac5f0e33b486
+# https://github.com/cilium/pwru/commit/e04f36ec2af58a989b24b7f58ad310b70384794f
+ARG PWRU_COMMIT=e04f36ec2af58a989b24b7f58ad310b70384794f
 RUN git clone https://github.com/cilium/pwru /pwru && git -C /pwru checkout "$PWRU_COMMIT"
 WORKDIR /pwru
-# pwru's pinned commit still resolves golang.org/x/net v0.57.0, which is
-# affected by CVE-2026-78669 and CVE-2026-78661. Bump it in pwru's own module before building;
-# the retina modules are already on a fixed version via the root go.mod.
-# pwru vendors its dependencies, so the vendor tree must be regenerated to
-# stay consistent with the updated go.mod.
-RUN GOFLAGS=-mod=mod go get golang.org/x/net@v0.62.0 \
-    && GOFLAGS=-mod=mod go mod vendor
 ARG GOARCH=amd64
 RUN set -eux; \
     case "$GOARCH" in \
@@ -33,7 +26,7 @@ RUN set -eux; \
     ./pwru --version
 
 # skopeo inspect docker://mcr.microsoft.com/azurelinux/base/core:3.0 --format "{{.Name}}@{{.Digest}}"
-FROM mcr.microsoft.com/azurelinux/base/core:3.0.20261128@sha256:d0364d7a968b9f88631fd0c84b007339d9598b5fcdb2e9bfda0a8c898f7ba742
+FROM mcr.microsoft.com/azurelinux/base/core:3.0.20261207@sha256:3d80808f5246bec33b0ba1c13c11ae5639fb322520b4781a8ca8e061e3817cf9
 
 # Keep the fixed RPM pin until the base image includes it; verify both architectures before removing.
 RUN tdnf install -y \
