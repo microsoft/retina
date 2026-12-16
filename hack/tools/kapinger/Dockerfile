@@ -18,7 +18,7 @@ WORKDIR /app
 COPY --from=builder /build/kapinger .
 CMD ["./kapinger"]
 
-FROM --platform=windows/amd64 mcr.microsoft.com/windows/servercore:ltsc2022 AS windows-amd64
+FROM --platform=windows/amd64 mcr.microsoft.com/windows/servercore:ltsc2022@sha256:bd297a590b34334c6985e02727de43f3bdb9b7e4b0eed94c847321424f7f849a AS windows-amd64
 WORKDIR /app
 COPY --from=builder /build/kapinger.exe .
 ENTRYPOINT [ "cmd.exe" ]
