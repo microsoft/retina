@@ -252,6 +252,15 @@ func InstallAndTestRetinaBasicMetrics(kubeConfigFilePath, chartPath, testPodName
 func UpgradeAndTestRetinaAdvancedMetrics(kubeConfigFilePath, chartPath, valuesFilePath, testPodNamespace string, windowsYears []string) *types.Job {
 	job := types.NewJob("Upgrade and test Retina with advanced metrics")
 
+	for _, year := range windowsYears {
+		job.AddStep(&windows.DeleteWorkload{
+			KubeConfigFilePath: kubeConfigFilePath,
+			Year:               year,
+		}, &types.StepOptions{
+			SkipSavingParametersToJob: true,
+		})
+	}
+
 	job.AddStep(&kubernetes.SetWindowsMetricMode{
 		KubeConfigFilePath: kubeConfigFilePath,
 		EnableEBPF:         true,
