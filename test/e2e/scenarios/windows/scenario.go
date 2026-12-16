@@ -17,6 +17,32 @@ import (
 
 const workloadDeleteTimeout = 5 * time.Minute
 
+type DeleteWorkload struct {
+	KubeConfigFilePath string
+	Year               string
+}
+
+func (d *DeleteWorkload) Prevalidate() error {
+	_, err := windowsBuild(d.Year)
+	return err
+}
+
+func (d *DeleteWorkload) Stop() error { return nil }
+
+func (d *DeleteWorkload) Run() error {
+	config, err := clientcmd.BuildConfigFromFlags("", d.KubeConfigFilePath)
+	if err != nil {
+		return fmt.Errorf("building kubeconfig: %w", err)
+	}
+	client, err := k8sclient.NewForConfig(config)
+	if err != nil {
+		return fmt.Errorf("creating Kubernetes client: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), workloadDeleteTimeout)
+	defer cancel()
+	return deleteWorkloadPod(ctx, client, "default", "non-hpc-pod-"+d.Year)
+}
+
 type Workload struct {
 	KubeConfigFilePath string
 	Year               string
@@ -33,19 +59,6 @@ func (w *Workload) Stop() error { return nil }
 func (w *Workload) Run() error {
 	build, err := windowsBuild(w.Year)
 	if err != nil {
-		return err
-	}
-	config, err := clientcmd.BuildConfigFromFlags("", w.KubeConfigFilePath)
-	if err != nil {
-		return fmt.Errorf("building kubeconfig: %w", err)
-	}
-	client, err := k8sclient.NewForConfig(config)
-	if err != nil {
-		return fmt.Errorf("creating Kubernetes client: %w", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), workloadDeleteTimeout)
-	defer cancel()
-	if err := deleteWorkloadPod(ctx, client, "default", "non-hpc-pod-"+w.Year); err != nil {
 		return err
 	}
 	step := &kubernetes.ApplyYamlConfig{
