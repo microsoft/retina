@@ -16,7 +16,7 @@ RUN --mount=type=cache,target="/root/.cache/go-build" go build -v -ldflags "-X g
 
 # Copy into final image
 # skopeo inspect docker://mcr.microsoft.com/windows/nanoserver:ltsc2022 --override-os windows --format "{{.Name}}@{{.Digest}}"
-FROM  mcr.microsoft.com/windows/nanoserver:ltsc2022@sha256:73dc8a32859883de357aec9c36847b5b07bb22bb60d4c9cca7d240f9d733fc97
+FROM  mcr.microsoft.com/windows/nanoserver:ltsc2022@sha256:c977d4012a88237627951f917efb2e2f4098c952dd9d86b3423838bfa16e279b
 
 COPY --from=builder /usr/bin/retina-operator.exe retina-operator.exe
 
