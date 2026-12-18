@@ -34,11 +34,16 @@ RUN retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "retry: attempt $n f
     fi
 COPY ./pkg/plugin /go/src/github.com/microsoft/retina/pkg/plugin
 WORKDIR /go/src/github.com/microsoft/retina
+# The go:generate directives fetch bpf2go with `go run ...@version`, which needs
+# the module proxy and checksum database even when the module cache is warm.
+# Retry only on transient network errors so compile errors still fail fast.
 # Sanity-check every arch-specific BPF object bpf2go produced is non-empty.
 RUN set -eu; \
+    transient='stream error|INTERNAL_ERROR|connection reset|i/o timeout|TLS handshake timeout|unexpected EOF|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout'; \
+    generate() { for n in 1 2 3; do rc=0; go generate -skip "mockgen" -x /go/src/github.com/microsoft/retina/pkg/plugin/... >/tmp/generate.log 2>&1 || rc=$?; cat /tmp/generate.log; [ "$rc" -ne 0 ] || return 0; [ "$n" -lt 3 ] && grep -Eq "$transient" /tmp/generate.log || return "$rc"; echo "generate: transient error, retrying (attempt $n failed)" >&2; sleep $((n * 10)); done; }; \
     if [ "$GOOS" = "linux" ] ; then \
     go mod init github.com/microsoft/retina; \
-    go generate -skip "mockgen" -x /go/src/github.com/microsoft/retina/pkg/plugin/...; \
+    generate; \
     if [ "$GOARCH" = "amd64" ]; then bpf_arch=x86; else bpf_arch="$GOARCH"; fi; \
     objects="$(find ./pkg/plugin -type f -name "*_bpfel_${bpf_arch}.o" -print)"; \
     test -n "$objects" || { echo "no BPF objects generated for ${bpf_arch}" >&2; exit 1; }; \
