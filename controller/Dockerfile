@@ -27,8 +27,10 @@ ENV GOOS=${GOOS}
 ENV GOARCH=${GOARCH}
 ENV CGO_ENABLED=0
 ENV GOEXPERIMENT=ms_nocgo_opensslcrypto
-RUN if [ "$GOOS" = "linux" ] ; then \
-    tdnf install -y clang lld bpftool libbpf-devel; \
+# retry absorbs transient package repo failures (HTTP 429/503) seen in CI.
+RUN retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "retry: attempt $n failed: $*" >&2; [ "$n" -lt 5 ] && sleep $((n * 10)); done; return 1; }; \
+    if [ "$GOOS" = "linux" ] ; then \
+    retry tdnf install -y clang lld bpftool libbpf-devel; \
     fi
 COPY ./pkg/plugin /go/src/github.com/microsoft/retina/pkg/plugin
 WORKDIR /go/src/github.com/microsoft/retina
@@ -65,7 +67,9 @@ WORKDIR /go/src/github.com/microsoft/retina
 # the zero-byte placeholders checked into the repo.
 COPY --from=bpf-gen /gen.tar.gz /gen.tar.gz
 COPY ./go.mod ./go.sum ./
-RUN go mod download
+# retry absorbs transient Go module proxy failures (stream errors) seen in CI.
+RUN retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "retry: attempt $n failed: $*" >&2; [ "$n" -lt 5 ] && sleep $((n * 10)); done; return 1; }; \
+    retry go mod download
 COPY . .
 RUN if [ "$GOOS" = "linux" ] ; then \
     rm -rf ./pkg/plugin && tar xvf /gen.tar.gz ./pkg/plugin; \
@@ -78,7 +82,8 @@ ENV GOARCH=${GOARCH}
 ENV GOEXPERIMENT=ms_nocgo_opensslcrypto
 WORKDIR /go/src/github.com/microsoft/retina
 COPY ./go.mod ./go.sum ./
-RUN go mod download
+RUN retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "retry: attempt $n failed: $*" >&2; [ "$n" -lt 5 ] && sleep $((n * 10)); done; return 1; }; \
+    retry go mod download
 COPY ./cmd/hubble-cli ./cmd/hubble-cli
 RUN CILIUM_VERSION="$(go list -m -f '{{.Version}}' github.com/cilium/cilium)" && \
     test -n "$CILIUM_VERSION" && \
@@ -122,7 +127,8 @@ RUN --mount=type=cache,target="/root/.cache/go-build" go build -v -o /go/bin/ret
 # tools image
 FROM azurelinux-core AS tools
 # Keep the fixed RPM pin until the base image includes it; verify both architectures before removing.
-RUN tdnf install -y \
+RUN retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "retry: attempt $n failed: $*" >&2; [ "$n" -lt 5 ] && sleep $((n * 10)); done; return 1; }; \
+    retry tdnf install -y \
     clang \
     bpftool \
     expat-2.10.0-2.azl3 \
