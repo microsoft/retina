@@ -8,7 +8,7 @@
     // (CI checks this), and "golangciLintVersion" to the golangci-lint tool,
     // so that the editor lints like CI.
     "ghcr.io/devcontainers/features/go:1.3.4": {
-      "version": "1.26.8",
+      "version": "1.26.12",
       "golangciLintVersion": "2.14.0"
     },
     // Only kubectl comes from this feature. go-setup installs Helm from
