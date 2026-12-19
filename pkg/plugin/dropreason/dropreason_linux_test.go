@@ -4,7 +4,9 @@
 package dropreason
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,6 +19,8 @@ import (
 	"unsafe"
 
 	"github.com/blang/semver/v4"
+	"github.com/cilium/cilium/api/v1/flow"
+	hubblev1 "github.com/cilium/cilium/pkg/hubble/api/v1"
 	"github.com/cilium/ebpf/perf"
 	kcfg "github.com/microsoft/retina/pkg/config"
 	"github.com/microsoft/retina/pkg/enricher"
@@ -626,4 +630,40 @@ func restoreBackup() {
 			panic(fmt.Sprintf("failed to restore dynamic header file: %v", err))
 		}
 	}
+}
+
+// The eBPF program reports ports in host byte order, so they must reach the flow unchanged.
+func TestProcessRecordPortsAreHostByteOrder(t *testing.T) {
+	log.SetupZapLogger(log.GetDefaultLogOpts())
+	ch := make(chan *hubblev1.Event, 1)
+	dr := &dropReason{
+		l:               log.Logger().Named("test"),
+		recordsChannel:  make(chan perf.Record, 1),
+		externalChannel: ch,
+	}
+
+	var buf bytes.Buffer
+	require.NoError(t, binary.Write(&buf, binary.LittleEndian, kprobePacket{
+		SrcIp:   0x0100000a,
+		DstIp:   0x0200000a,
+		SrcPort: 8080,
+		DstPort: 6379,
+		Proto:   6,
+	}))
+	dr.recordsChannel <- perf.Record{RawSample: buf.Bytes()}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	dr.wg.Add(1)
+	go dr.processRecord(ctx, 0)
+
+	select {
+	case ev := <-ch:
+		f := ev.Event.(*flow.Flow)
+		require.EqualValues(t, 8080, f.GetL4().GetTCP().GetSourcePort())
+		require.EqualValues(t, 6379, f.GetL4().GetTCP().GetDestinationPort())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for flow")
+	}
+	cancel()
+	dr.wg.Wait()
 }
