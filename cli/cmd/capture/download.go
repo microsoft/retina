@@ -303,10 +303,10 @@ var downloadExample = templates.Examples(i18n.T(`
 		kubectl retina capture list
 
 		# Download the capture file(s) created using the capture name
-		kubectl retina capture download --name <capture-name>
+		kubectl retina capture download --name "<capture-name>"
 
 		# Download the capture file(s) created using the capture name and define output location
-		kubectl retina capture download --name <capture-name> -o <output-location>
+		kubectl retina capture download --name "<capture-name>" -o "<output-location>"
 
 		# Download all available captures
 		kubectl retina capture download --all

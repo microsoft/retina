@@ -7,19 +7,19 @@ Retina Capture create Kubernetes Jobs and translate the flags into the specifica
 Run the following command to list captures:
 
 ```shell
-kubectl retina capture list -n <capture namespace>
+kubectl retina capture list -n "<capture namespace>"
 ```
 
 or get jobs through the capture name:
 
 ```shell
-kubectl get job --selector  capture-name=<capture name> -n <capture namespace>
+kubectl get job --selector  "capture-name=<capture name>" -n "<capture namespace>"
 ```
 
 and then get the Pod through the job name by:
 
 ```shell
-kubectl get pod -n <capture namespace> --seletor job-name=<capture job name>
+kubectl get pod -n "<capture namespace>" --selector "job-name=<capture job name>"
 ```
 
 ## Capture Pod ImagePullBackOff
@@ -34,19 +34,19 @@ To continue creating a capture on this windows node, you may delete the Capture 
 - List Capture Pods running on the Windows node
 
 ```shell
-kubectl get pod -A -o wide |grep <Windows node name>
+kubectl get pod -A -o wide |grep "<Windows node name>"
 ```
 
 - Get Capture name from the Pod
 
 ```shell
-kubectl describe pod <capture pod name> -n <capture pod namespace>  |grep capture-name| awk -F "=" '{print $2}' 
+kubectl describe pod "<capture pod name>" -n "<capture pod namespace>"  |grep capture-name| awk -F "=" '{print $2}'
 ```
 
 - Delete the Capture
 
 ```shelll
-kubectl retina capture delete --namespace <capture pod namespace> --name <capture name>
+kubectl retina capture delete --namespace "<capture pod namespace>" --name "<capture name>"
 ```
 
 ## Network packets are not correctly captured
