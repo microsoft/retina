@@ -104,8 +104,10 @@ Use "kubectl-retina [command] --help" for more information about a command.
 To quickly start creating a capture:
 
 ```bash
-kubectl retina capture create --pod-selectors <app=my-app>
+kubectl retina capture create --pod-selectors="app=my-app"
 ```
+
+Replace `app=my-app` with a label that matches your pods.
 
 For further CLI documentation, see [Capture with Retina CLI](https://retina.sh/docs/Captures/cli).
 

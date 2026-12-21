@@ -124,8 +124,8 @@ var createExample = templates.Examples(i18n.T(`
 		# Capture on specific network interfaces (instead of all interfaces)
 		kubectl retina capture create --node-selectors="agentpool=agentpool" --interfaces="eth0,eth1"
 
-		# Select nodes using node-selector and upload the artifacts to blob storage with SAS URL https://testaccount.blob.core.windows.net/<token>
-		kubectl retina capture create --node-selectors="agentpool=agentpool" --blob-upload=https://testaccount.blob.core.windows.net/<token>
+		# Select nodes using node-selector and upload the artifacts to blob storage with a SAS URL that has write permission
+		kubectl retina capture create --node-selectors="agentpool=agentpool" --blob-upload "<Blob SAS URL>"
 
 		# Select nodes using node-selector and upload the artifacts to AWS S3
 		kubectl retina capture create --node-selectors="agentpool=agentpool" \

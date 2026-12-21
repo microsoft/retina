@@ -42,8 +42,8 @@ If your cluster denies any of these, the capture Job's pod will fail admission a
 To surface asynchronous Pod admission failures when using `capture create --no-wait=true`, the caller must be able to `list` Events and `list` Jobs in the capture namespace. Check access with:
 
 ```bash
-kubectl auth can-i list events --namespace <capture-namespace>
-kubectl auth can-i list jobs.batch --namespace <capture-namespace>
+kubectl auth can-i list events --namespace "<capture-namespace>"
+kubectl auth can-i list jobs.batch --namespace "<capture-namespace>"
 ```
 
 With these permissions, the CLI checks Job startup for up to five seconds. It returns a detected `FailedCreate` error only if the Job has not started by the end of that window. A successful command remains best-effort and does not guarantee that every capture Pod has started. If Event access is unavailable, capture creation remains backward compatible and returns after creating the Jobs with a warning that startup could not be checked.
@@ -321,7 +321,7 @@ Deleting the capture also removes its jobs and pods, and `kubectl retina capture
   1. Before deleting the capture, note which nodes run the capture pods:
 
      ```sh
-     kubectl get pods --namespace <capture-namespace> --selector capture-name=example-rotating --output wide
+     kubectl get pods --namespace "<capture-namespace>" --selector capture-name=example-rotating --output wide
      ```
 
   2. Delete the capture and wait until its pods are gone, which means the tarballs have been written.
@@ -329,15 +329,15 @@ Deleting the capture also removes its jobs and pods, and `kubectl retina capture
   3. Start a debug pod on each node. The node's file system is available under `/host` in the debug pod. The command prints the name of the debug pod it creates:
 
      ```sh
-     kubectl debug node/<node-name> --image=busybox -- sleep 3600
+     kubectl debug "node/<node-name>" --image=busybox -- sleep 3600
      ```
 
   4. Copy the tarball out of the debug pod, then delete the debug pod:
 
      ```sh
-     kubectl exec <debug-pod-name> -- ls /host/var/log/retina/captures/example-rotating
-     kubectl cp <debug-pod-name>:/host/var/log/retina/captures/example-rotating/<tarball-name> ./<tarball-name>
-     kubectl delete pod <debug-pod-name>
+     kubectl exec "<debug-pod-name>" -- ls /host/var/log/retina/captures/example-rotating
+     kubectl cp "<debug-pod-name>:/host/var/log/retina/captures/example-rotating/<tarball-name>" "./<tarball-name>"
+     kubectl delete pod "<debug-pod-name>"
      ```
 
   If you cannot use `kubectl debug`, you can read the same path through SSH or any other node access.
@@ -367,7 +367,7 @@ Storage Account
 ```sh
 kubectl retina capture create \
   --name example-blob \
-  --blob-upload <Blob SAS URL with write permission>
+  --blob-upload "<Blob SAS URL with write permission>"
 ```
 
 AWS S3
@@ -496,13 +496,13 @@ The `kubectl retina capture download` command allows you to download capture fil
 Download capture files using the capture name:
 
 ```sh
-kubectl retina capture download --name <capture-name>
+kubectl retina capture download --name "<capture-name>"
 ```
 
 Download capture files and specify an output location:
 
 ```sh
-kubectl retina capture download --name <capture-name> -o <output-location>
+kubectl retina capture download --name "<capture-name>" -o "<output-location>"
 ```
 
 Download all available captures in the current namespace:
@@ -728,7 +728,7 @@ kubectl retina capture create \
 Use custom retina-agent image by specifying it in the `RETINA_AGENT_IMAGE` environment variable:
 
 ```sh
-RETINA_AGENT_IMAGE=<YOUR RETINA AGENT IMAGE> \
+RETINA_AGENT_IMAGE="<YOUR RETINA AGENT IMAGE>" \
 kubectl retina capture create \
   --name capture-test \
   --host-path test \
@@ -739,7 +739,7 @@ kubectl retina capture create \
 
 ## Cleanup
 
-By default (`--no-wait=true`), the CLI exits right after creating the capture jobs and leaves them in the cluster. Delete them with `kubectl retina capture delete --name <capture-name>`, where `<capture-name>` is the value of `--name` (`retina-capture` by default).
+By default (`--no-wait=true`), the CLI exits right after creating the capture jobs and leaves them in the cluster. Delete them with `kubectl retina capture delete --name "<capture-name>"`, where `<capture-name>` is the value of `--name` (`retina-capture` by default).
 
 When `--no-wait=false` is specified, the CLI waits for the jobs to complete, then deletes the jobs and the secrets it created. If the jobs do not complete in time, they are kept for debugging and must be deleted manually.
 
