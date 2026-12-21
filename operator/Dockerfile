@@ -11,7 +11,9 @@ ARG APP_INSIGHTS_ID
 WORKDIR /workspace
 COPY . .
 
-RUN tdnf install -y jq libgcc-13.2.0-8.azl3
+# retry absorbs transient package repo and Go module proxy failures seen in CI.
+RUN retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "retry: attempt $n failed: $*" >&2; [ "$n" -lt 5 ] && sleep $((n * 10)); done; return 1; }; \
+    retry tdnf install -y jq libgcc-13.2.0-8.azl3
 
 # Default linux/architecture.
 ARG GOOS=linux
@@ -19,6 +21,11 @@ ENV GOOS=${GOOS}
 
 ARG GOARCH=amd64
 ENV GOARCH=${GOARCH}
+
+# make manifests and go build fetch modules implicitly, with no retry. Download
+# them first so a transient proxy failure is retried here.
+RUN retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "retry: attempt $n failed: $*" >&2; [ "$n" -lt 5 ] && sleep $((n * 10)); done; return 1; }; \
+    retry go mod download
 
 # make manifests runs controller-gen, a build-time host tool that must be
 # compiled for and executed on the build host, not the target arch. Unset the

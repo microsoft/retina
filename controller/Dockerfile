@@ -27,16 +27,23 @@ ENV GOOS=${GOOS}
 ENV GOARCH=${GOARCH}
 ENV CGO_ENABLED=0
 ENV GOEXPERIMENT=ms_nocgo_opensslcrypto
-RUN if [ "$GOOS" = "linux" ] ; then \
-    tdnf install -y clang lld bpftool libbpf-devel; \
+# retry absorbs transient package repo failures (HTTP 429/503) seen in CI.
+RUN retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "retry: attempt $n failed: $*" >&2; [ "$n" -lt 5 ] && sleep $((n * 10)); done; return 1; }; \
+    if [ "$GOOS" = "linux" ] ; then \
+    retry tdnf install -y clang lld bpftool libbpf-devel; \
     fi
 COPY ./pkg/plugin /go/src/github.com/microsoft/retina/pkg/plugin
 WORKDIR /go/src/github.com/microsoft/retina
+# The go:generate directives fetch bpf2go with `go run ...@version`, which needs
+# the module proxy and checksum database even when the module cache is warm.
+# Retry only on transient network errors so compile errors still fail fast.
 # Sanity-check every arch-specific BPF object bpf2go produced is non-empty.
 RUN set -eu; \
+    transient='stream error|INTERNAL_ERROR|connection reset|i/o timeout|TLS handshake timeout|unexpected EOF|Too Many Requests|Bad Gateway|Service Unavailable|Gateway Timeout'; \
+    generate() { for n in 1 2 3; do rc=0; go generate -skip "mockgen" -x /go/src/github.com/microsoft/retina/pkg/plugin/... >/tmp/generate.log 2>&1 || rc=$?; cat /tmp/generate.log; [ "$rc" -ne 0 ] || return 0; [ "$n" -lt 3 ] && grep -Eq "$transient" /tmp/generate.log || return "$rc"; echo "generate: transient error, retrying (attempt $n failed)" >&2; sleep $((n * 10)); done; }; \
     if [ "$GOOS" = "linux" ] ; then \
     go mod init github.com/microsoft/retina; \
-    go generate -skip "mockgen" -x /go/src/github.com/microsoft/retina/pkg/plugin/...; \
+    generate; \
     if [ "$GOARCH" = "amd64" ]; then bpf_arch=x86; else bpf_arch="$GOARCH"; fi; \
     objects="$(find ./pkg/plugin -type f -name "*_bpfel_${bpf_arch}.o" -print)"; \
     test -n "$objects" || { echo "no BPF objects generated for ${bpf_arch}" >&2; exit 1; }; \
@@ -65,7 +72,9 @@ WORKDIR /go/src/github.com/microsoft/retina
 # the zero-byte placeholders checked into the repo.
 COPY --from=bpf-gen /gen.tar.gz /gen.tar.gz
 COPY ./go.mod ./go.sum ./
-RUN go mod download
+# retry absorbs transient Go module proxy failures (stream errors) seen in CI.
+RUN retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "retry: attempt $n failed: $*" >&2; [ "$n" -lt 5 ] && sleep $((n * 10)); done; return 1; }; \
+    retry go mod download
 COPY . .
 RUN if [ "$GOOS" = "linux" ] ; then \
     rm -rf ./pkg/plugin && tar xvf /gen.tar.gz ./pkg/plugin; \
@@ -78,7 +87,8 @@ ENV GOARCH=${GOARCH}
 ENV GOEXPERIMENT=ms_nocgo_opensslcrypto
 WORKDIR /go/src/github.com/microsoft/retina
 COPY ./go.mod ./go.sum ./
-RUN go mod download
+RUN retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "retry: attempt $n failed: $*" >&2; [ "$n" -lt 5 ] && sleep $((n * 10)); done; return 1; }; \
+    retry go mod download
 COPY ./cmd/hubble-cli ./cmd/hubble-cli
 RUN CILIUM_VERSION="$(go list -m -f '{{.Version}}' github.com/cilium/cilium)" && \
     test -n "$CILIUM_VERSION" && \
@@ -122,7 +132,8 @@ RUN --mount=type=cache,target="/root/.cache/go-build" go build -v -o /go/bin/ret
 # tools image
 FROM azurelinux-core AS tools
 # Keep the fixed RPM pin until the base image includes it; verify both architectures before removing.
-RUN tdnf install -y \
+RUN retry() { for n in 1 2 3 4 5; do "$@" && return 0; echo "retry: attempt $n failed: $*" >&2; [ "$n" -lt 5 ] && sleep $((n * 10)); done; return 1; }; \
+    retry tdnf install -y \
     clang \
     bpftool \
     expat-2.10.0-2.azl3 \
