@@ -3,6 +3,7 @@ package endpointcontroller
 import (
 	"context"
 	"log/slog"
+	"math"
 	"time"
 
 	"github.com/pkg/errors"
@@ -165,6 +166,24 @@ func (im *IdentityManager) GetIdentityAndIncrementReference(ctx context.Context,
 	im.labelIdentities[lbls.String()] = idObj.ID
 
 	return int64(idObj.ID), nil
+}
+
+// LookupIdentityLabels returns the labels of an existing global identity.
+// ErrIdentityNotFound is returned if no CiliumIdentity has this ID.
+func (im *IdentityManager) LookupIdentityLabels(ctx context.Context, id int64) (labels.Labels, error) {
+	if err := im.alloc.WaitForInitialGlobalIdentities(ctx); err != nil {
+		return nil, errors.Wrap(err, "failed waiting for initial identity sync")
+	}
+
+	if id <= 0 || id > math.MaxUint32 {
+		return nil, errors.Wrapf(ErrIdentityNotFound, "invalid id %d", id)
+	}
+	idObj := im.alloc.LookupIdentityByID(ctx, identity.NumericIdentity(id))
+	if idObj == nil {
+		return nil, errors.Wrapf(ErrIdentityNotFound, "id %d", id)
+	}
+
+	return idObj.Labels, nil
 }
 
 func (im *IdentityManager) lookupIdentity(ctx context.Context, lbls labels.Labels) (int64, error) {
