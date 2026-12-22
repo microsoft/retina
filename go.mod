@@ -9,7 +9,7 @@ require (
 	github.com/spf13/cobra v1.10.2
 	go.uber.org/zap v1.28.0
 	k8s.io/client-go v0.36.4
-	sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.26.6
+	sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.27.1
 	sigs.k8s.io/cloud-provider-azure/pkg/azclient/configloader v0.14.0
 )
 
