@@ -1,5 +1,5 @@
 # skopeo inspect docker://mcr.microsoft.com/oss/go/microsoft/golang:1.26 --format "{{.Name}}@{{.Digest}}"
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.26@sha256:07a20e70b59d024df40b49bd7fb388abd1bb118d4db079347248c559a4dfe617 AS build
+FROM mcr.microsoft.com/oss/go/microsoft/golang:1.26@sha256:8d015e0c47442166ffec097a65b72851593dfcf081818ee61ec51fe7f30ecd13 AS build
 ADD . .
 WORKDIR /go/toolbox/
 RUN GOOS=linux go build -o server .

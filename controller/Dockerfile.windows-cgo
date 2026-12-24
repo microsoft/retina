@@ -1,5 +1,5 @@
 # skopeo inspect docker://mcr.microsoft.com/oss/go/microsoft/golang:1.26.10-1-windowsservercore-ltsc2022 --override-os windows --format "{{.Name}}@{{.Digest}}"
-FROM --platform=windows/amd64 mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1-windowsservercore-ltsc2022@sha256:0b6dbc925217f129a34d2ae317c20135fcbdbe5022f19aa5b2a1b2f627ef0e4b AS cgo
+FROM --platform=windows/amd64 mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-1-windowsservercore-ltsc2022@sha256:41e99923db42d81ab62066d3c1746cf7b8fd37a8ae8eb08065ae796c4e3ec0f2 AS cgo
 
 SHELL ["powershell", "-Command", "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue';"]
 
