@@ -189,6 +189,9 @@ capture:
   # cannot influence the base. Leave empty to use the operator default
   # (/var/log/retina/captures).
   hostPathBaseDir: ""
+  # Namespaces allowed to submit node-wide or cross-namespace Capture CRs.
+  # Null defaults to the operator's namespace; [] disallows all scoped Captures.
+  nodeScopeAllowedNamespaces: null
   admissionPolicy:
     # enabled installs a ValidatingAdmissionPolicy (requires Kubernetes >= 1.30)
     # that only lets users holding the cluster-scoped 'capture-nodes' /

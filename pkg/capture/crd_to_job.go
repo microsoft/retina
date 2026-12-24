@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -53,8 +54,9 @@ var (
 	// IP address yet, or have completed. Without a current Pod IP, the capture filter can't be restricted to the Pod.
 	errPodTargetsNotRunning = errors.New("the selected Pods are not running or have no IP address (not scheduled, not started, or completed); target running Pods")
 	// errPodTargetWithoutIPs guards renderJob: a Pod target must always carry the Pod IPs that restrict its filter.
-	errPodTargetWithoutIPs = errors.New("refusing to render a Pod capture target without Pod IP addresses")
-	errNoNamespacesMatch   = errors.New("no namespaces match the namespace selector")
+	errPodTargetWithoutIPs             = errors.New("refusing to render a Pod capture target without Pod IP addresses")
+	errNoNamespacesMatch               = errors.New("no namespaces match the namespace selector")
+	errCaptureScopeNamespaceNotAllowed = errors.New("nodeSelector and namespaceSelector Captures are only allowed from configured namespaces")
 	// errTcpdumpFilterIncompatibleWithSourceDestIPs: obtainAndValidateUserFilter gives the generated pcapFilter
 	// precedence over the deprecated tcpdumpFilter, so combining them would silently drop the tcpdumpFilter.
 	errTcpdumpFilterIncompatibleWithSourceDestIPs = errors.New("tcpdumpFilter (deprecated) cannot be combined with sourceIPs/destinationIPs; use pcapFilter instead")
@@ -710,8 +712,22 @@ func (translator *CaptureToPodTranslator) validateTargetSelector(captureTarget r
 	return nil
 }
 
+// ValidateCaptureScopeNamespace checks the allowlist without resolving targets or outputs.
+func (translator *CaptureToPodTranslator) ValidateCaptureScopeNamespace(capture *retinav1alpha1.Capture) error {
+	target := capture.Spec.CaptureConfiguration.CaptureTarget
+	if translator.config.EnforceCaptureScopeNamespaceAllowlist &&
+		(target.NodeSelector != nil || target.NamespaceSelector != nil) &&
+		!slices.Contains(translator.config.CaptureNodeScopeAllowedNamespaces, capture.Namespace) {
+		return fmt.Errorf("%w: namespace %q is not allowed", errCaptureScopeNamespaceNotAllowed, capture.Namespace)
+	}
+	return nil
+}
+
 func (translator *CaptureToPodTranslator) validateCapture(capture *retinav1alpha1.Capture) error {
 	if err := translator.validateTargetSelector(capture.Spec.CaptureConfiguration.CaptureTarget); err != nil {
+		return err
+	}
+	if err := translator.ValidateCaptureScopeNamespace(capture); err != nil {
 		return err
 	}
 

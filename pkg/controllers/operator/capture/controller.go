@@ -37,12 +37,13 @@ import (
 const (
 	captureFinalizer = "kappio.io/capture-cleanup"
 
-	captureErrorReasonExceedJobNumLimit  = "ExceedJobNumLimit"
-	captureErrorReasonFindSecretFailed   = "FindSecretFailed"
-	captureErrorReasonOthers             = "OtherError"
-	captureErrorReasonCreateJobFailed    = "CreateJobFailed"
-	captureErrorReasonCreateSecretFailed = "CreateSecretFailed"
-	captureErrorReasonRunJobFailed       = "RunJobFailed"
+	captureErrorReasonExceedJobNumLimit   = "ExceedJobNumLimit"
+	captureErrorReasonFindSecretFailed    = "FindSecretFailed"
+	captureErrorReasonOthers              = "OtherError"
+	captureErrorReasonCreateJobFailed     = "CreateJobFailed"
+	captureErrorReasonCreateSecretFailed  = "CreateSecretFailed"
+	captureErrorReasonRunJobFailed        = "RunJobFailed"
+	captureErrorReasonNamespaceNotAllowed = "NamespaceNotAllowed"
 
 	captureInPogressReason        = "JobsInProgress"
 	captureCompleteReason         = "JobsCompleted"
@@ -50,6 +51,10 @@ const (
 	captureFailedJobFailedMessage = "%d Capture jobs are in failed state"
 	captureCompleteMessage        = "All %d Capture jobs are completed"
 )
+
+type managedStorageAccount interface {
+	CreateContainerSASURL(context.Context, string, time.Duration) (string, error)
+}
 
 // CaptureReconciler reconciles a Capture object
 type CaptureReconciler struct {
@@ -60,7 +65,7 @@ type CaptureReconciler struct {
 
 	captureToPodTranslator *pkgcapture.CaptureToPodTranslator
 
-	managedStorageAccountManager *managedOutputLocation.StorageAccountManager
+	managedStorageAccountManager managedStorageAccount
 }
 
 func NewCaptureReconciler(c client.Client, scheme *runtime.Scheme, kubeClient kubernetes.Interface, captureConfig config.CaptureConfig) (*CaptureReconciler, error) {
@@ -75,10 +80,10 @@ func NewCaptureReconciler(c client.Client, scheme *runtime.Scheme, kubeClient ku
 	if captureConfig.EnableManagedStorageAccount {
 		cr.logger.Info("Managed storage account is enabled")
 		managedStorageAccountManager := managedOutputLocation.NewStorageAccountManager()
-		cr.managedStorageAccountManager = managedStorageAccountManager
-		if err := cr.managedStorageAccountManager.Init(captureConfig.AzureCredentialConfig); err != nil {
+		if err := managedStorageAccountManager.Init(captureConfig.AzureCredentialConfig); err != nil {
 			return nil, fmt.Errorf("failed to initialize managed storage account manager: %w", err)
 		}
+		cr.managedStorageAccountManager = managedStorageAccountManager
 	}
 
 	return cr, nil
@@ -143,6 +148,11 @@ func (cr *CaptureReconciler) updateCaptureStatusFromJobs(ctx context.Context, ca
 	captureRef := types.NamespacedName{
 		Namespace: capture.Namespace,
 		Name:      capture.Name,
+	}
+
+	if errorCondition := meta.FindStatusCondition(capture.Status.Conditions, string(retinav1alpha1.CaptureError)); errorCondition != nil &&
+		errorCondition.Reason == captureErrorReasonNamespaceNotAllowed {
+		meta.RemoveStatusCondition(&capture.Status.Conditions, string(retinav1alpha1.CaptureError))
 	}
 
 	isJobFinished := func(job *batchv1.Job) (bool, batchv1.JobConditionType) {
@@ -262,15 +272,7 @@ func (cr *CaptureReconciler) createJobsFromCapture(ctx context.Context, capture 
 			errorReason = captureErrorReasonOthers
 			cr.logger.Error("Failed to translate Capture to jobs", zap.Error(err), zap.String("Capture", captureRef.String()))
 		}
-		// Update status of capture to error
-		meta.SetStatusCondition(&capture.Status.Conditions, metav1.Condition{
-			Type:    string(retinav1alpha1.CaptureError),
-			Status:  metav1.ConditionTrue,
-			Reason:  errorReason,
-			Message: err.Error(),
-		})
-
-		return cr.updateStatus(ctx, capture)
+		return cr.updateCaptureError(ctx, capture, errorReason, err.Error())
 	}
 
 	for _, job := range jobs {
@@ -297,6 +299,7 @@ func (cr *CaptureReconciler) createJobsFromCapture(ctx context.Context, capture 
 	}
 
 	// Update the status of Capture to inProgress after all jobs are created successfully.
+	meta.RemoveStatusCondition(&capture.Status.Conditions, string(retinav1alpha1.CaptureError))
 	meta.SetStatusCondition(&capture.Status.Conditions, metav1.Condition{
 		Type:    string(retinav1alpha1.CaptureComplete),
 		Status:  metav1.ConditionFalse,
@@ -328,6 +331,11 @@ func (cr *CaptureReconciler) handleUpdate(ctx context.Context, capture *retinav1
 	// Once the jobs are created, we'll update the status of the Capture according to the status of the jobs.
 	if len(captureJobList.Items) != 0 {
 		return cr.updateCaptureStatusFromJobs(ctx, capture, captureJobList.Items)
+	}
+
+	if err := cr.captureToPodTranslator.ValidateCaptureScopeNamespace(capture); err != nil {
+		cr.logger.Error("Capture namespace is not allowed", zap.Error(err), zap.String("Capture", captureRef.String()))
+		return cr.updateCaptureError(ctx, capture, captureErrorReasonNamespaceNotAllowed, err.Error())
 	}
 
 	// Set StartTime for CRD-created captures since the operator doesn't do it by default
@@ -468,6 +476,16 @@ func (cr *CaptureReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&retinav1alpha1.Capture{}).
 		Owns(&batchv1.Job{}). // Once the job owned by capture is created /deleted/updated, the capture will be reconciled.
 		Complete(cr)
+}
+
+func (cr *CaptureReconciler) updateCaptureError(ctx context.Context, capture *retinav1alpha1.Capture, reason, message string) (ctrl.Result, error) {
+	meta.SetStatusCondition(&capture.Status.Conditions, metav1.Condition{
+		Type:    string(retinav1alpha1.CaptureError),
+		Status:  metav1.ConditionTrue,
+		Reason:  reason,
+		Message: message,
+	})
+	return cr.updateStatus(ctx, capture)
 }
 
 // get latest version of the capture before updating its status to avoid update conflicts

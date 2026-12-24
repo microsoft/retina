@@ -33,7 +33,9 @@ kubectl create clusterrolebinding alice-capture-nodes \
     --clusterrole=retina-operator-capture-nodes --user=alice
 ```
 
-The ClusterRole names use the `operator.name` Helm value as prefix (`retina-operator` by default). To install without the policy, for example on clusters older than 1.30, set `capture.admissionPolicy.enabled=false`; `nodeSelector` and `namespaceSelector` are then not restricted by RBAC.
+The ClusterRole names use the `operator.name` Helm value as prefix (`retina-operator` by default). To install without the policy, for example on clusters older than 1.30, set `capture.admissionPolicy.enabled=false`; the requesting user's RBAC is then not checked by admission.
+
+Separately, the operator checks a namespace allowlist before starting `nodeSelector` and `namespaceSelector` Captures. By default, it starts these Captures only from the operator's installation namespace. Set `capture.nodeScopeAllowedNamespaces` in Helm values to replace the default with a list of trusted namespaces (for example `[kube-system, netops]`), or use `[]` to disable these Capture types. The allowlist checks where the Capture CR was created, not what it targets. It does not grant permission to create Captures, and it remains active if the admission policy is disabled. On upgrade or after an allowlist change, requests outside the allowed namespaces cannot start new Jobs; Jobs already created are not stopped.
 
 When rendering the chart offline with `helm template`, pass your cluster's version with `--kube-version` (for example `--kube-version 1.31.0`). Without it, Helm assumes the Kubernetes version it was built against, which is older than 1.30 for Helm 3.14 and earlier, and the policy's version check fails.
 

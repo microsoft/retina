@@ -31,6 +31,8 @@ const (
 	captureNodesClusterRole       = "retina-operator-capture-nodes"
 	captureNamespacesClusterRole  = "retina-operator-capture-namespaces"
 	minAdmissionPolicyKubeVersion = "v1.30.0"
+	helmNamespaceKey              = "namespace"
+	helmCaptureKey                = "capture"
 )
 
 // renderRetinaChart renders every template of the standard Retina chart for the
@@ -73,6 +75,48 @@ func operatorEnabled(extra map[string]any) map[string]any {
 		vals[k] = v
 	}
 	return vals
+}
+
+func TestCaptureNodeScopeAllowedNamespacesConfig(t *testing.T) {
+	const allowlistKey = "nodeScopeAllowedNamespaces"
+	tests := []struct {
+		name       string
+		overrides  map[string]any
+		wantConfig string
+	}{
+		{
+			name:       "defaults to the operator namespace",
+			overrides:  operatorEnabled(map[string]any{helmNamespaceKey: "retina-system"}),
+			wantConfig: `captureNodeScopeAllowedNamespaces: ["retina-system"]`,
+		},
+		{
+			name: "supports explicitly configured namespaces",
+			overrides: operatorEnabled(map[string]any{
+				helmCaptureKey: map[string]any{
+					allowlistKey: []any{"kube-system", "netops"},
+				},
+			}),
+			wantConfig: `captureNodeScopeAllowedNamespaces: ["kube-system","netops"]`,
+		},
+		{
+			name: "preserves an explicit empty allowlist",
+			overrides: operatorEnabled(map[string]any{
+				helmCaptureKey: map[string]any{allowlistKey: []any{}},
+			}),
+			wantConfig: `captureNodeScopeAllowedNamespaces: []`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rendered, err := renderRetinaChart(t, minAdmissionPolicyKubeVersion, tt.overrides)
+			require.NoError(t, err)
+			require.Contains(t,
+				rendered["retina/templates/operator-configmap.yaml"],
+				tt.wantConfig,
+			)
+		})
+	}
 }
 
 // decodeManifest splits a rendered multi-document YAML template into objects,

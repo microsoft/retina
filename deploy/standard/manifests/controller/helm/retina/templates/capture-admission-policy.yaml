@@ -1,7 +1,7 @@
 {{- /* dig defaults to true when the key is absent, e.g. on `helm upgrade --reuse-values` from a release that predates this value. */ -}}
 {{- if and .Values.operator.enabled (dig "admissionPolicy" "enabled" true .Values.capture) }}
 {{- if not (semverCompare ">=1.30-0" .Capabilities.KubeVersion.Version) }}
-{{- fail (printf "capture.admissionPolicy.enabled requires Kubernetes >= 1.30 (admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy), but the target cluster is %s. Upgrade the cluster, or set capture.admissionPolicy.enabled=false to install without it (node-wide and cross-namespace Captures are then unrestricted)." .Capabilities.KubeVersion.Version) }}
+{{- fail (printf "capture.admissionPolicy.enabled requires Kubernetes >= 1.30 (admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy), but the target cluster is %s. Upgrade the cluster, or set capture.admissionPolicy.enabled=false to install without admission RBAC checks; the operator namespace allowlist still applies." .Capabilities.KubeVersion.Version) }}
 {{- end }}
 # The operator never sees who created a Capture, so the authorization check for
 # node-wide (nodeSelector) and cross-namespace (namespaceSelector) targets runs
