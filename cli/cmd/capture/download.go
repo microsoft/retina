@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/storage"
-	retinacmd "github.com/microsoft/retina/cli/cmd"
 	pkgcapture "github.com/microsoft/retina/pkg/capture"
 	captureConstants "github.com/microsoft/retina/pkg/capture/constants"
 	captureFile "github.com/microsoft/retina/pkg/capture/file"
@@ -179,7 +178,7 @@ func getDownloadCmd(node *corev1.Node, hostPath, fileName, hostPathBaseDir strin
 	// validation (or a --host-path-base-dir that doesn't match the one used at
 	// creation), so surface it as a warning for tampering detection.
 	rejectPath := func(reason error) (*DownloadCmd, error) {
-		retinacmd.Logger.Warn("Rejected unsafe download path from pod annotations",
+		getLogger().Warn("Rejected unsafe download path from pod annotations",
 			zap.String("node", node.Name), zap.String("hostPath", hostPath), zap.String("fileName", fileName),
 			zap.String("hostPathBaseDir", hostPathBaseDir), zap.Error(reason))
 		return nil, fmt.Errorf("%w: hostPath=%q fileName=%q: %w", ErrUnsafeDownloadPath, hostPath, fileName, reason)
@@ -261,12 +260,12 @@ func getNodeOS(node *corev1.Node) (NodeOS, error) {
 	nodeOS := strings.ToLower(node.Status.NodeInfo.OperatingSystem)
 
 	if strings.Contains(nodeOS, "windows") {
-		retinacmd.Logger.Info("Detected node OS: Windows", zap.String("node", node.Name), zap.String("os", node.Status.NodeInfo.OperatingSystem))
+		getLogger().Info("Detected node OS: Windows", zap.String("node", node.Name), zap.String("os", node.Status.NodeInfo.OperatingSystem))
 		return Windows, nil
 	}
 
 	if strings.Contains(nodeOS, "linux") {
-		retinacmd.Logger.Info("Detected node OS: Linux", zap.String("node", node.Name), zap.String("os", node.Status.NodeInfo.OperatingSystem))
+		getLogger().Info("Detected node OS: Linux", zap.String("node", node.Name), zap.String("os", node.Status.NodeInfo.OperatingSystem))
 		return Linux, nil
 	}
 
@@ -286,14 +285,14 @@ func getWindowsContainerImage(node *corev1.Node) string {
 	case strings.Contains(osImage, "2016"):
 		suffix = "ltsc2016"
 	default:
-		retinacmd.Logger.Warn("Could not determine Windows LTSC version, defaulting to ltsc2022",
+		getLogger().Warn("Could not determine Windows LTSC version, defaulting to ltsc2022",
 			zap.String("node", node.Name),
 			zap.String("osImage", osImage))
 		suffix = "ltsc2022"
 	}
 
 	containerImage := "mcr.microsoft.com/windows/nanoserver:" + suffix
-	retinacmd.Logger.Info("Selected Windows container image", zap.String("image", containerImage))
+	getLogger().Info("Selected Windows container image", zap.String("image", containerImage))
 
 	return containerImage
 }
@@ -516,7 +515,7 @@ func (ds *DownloadService) deleteDownloadPod(ctx context.Context, podName string
 	defer cancel()
 	err := ds.kubeClient.CoreV1().Pods(ds.namespace).Delete(deleteCtx, podName, metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](1)})
 	if err != nil && !apierrors.IsNotFound(err) {
-		retinacmd.Logger.Warn("Failed to delete download pod; it stops at its deadline",
+		getLogger().Warn("Failed to delete download pod; it stops at its deadline",
 			zap.String("namespace", ds.namespace), zap.String("name", podName), zap.Error(err))
 	}
 }
@@ -615,14 +614,14 @@ func downloadFromBlob() error {
 	u, err := url.Parse(blobURL)
 	if err != nil {
 		err = captureUtils.RedactURLQueriesInError(err)
-		retinacmd.Logger.Error("err: ", zap.Error(err))
+		getLogger().Error("err: ", zap.Error(err))
 		return fmt.Errorf("failed to parse SAS URL: %w", err)
 	}
 
 	b, err := storage.NewAccountSASClientFromEndpointToken(u.String(), u.Query().Encode())
 	if err != nil {
 		err = captureUtils.RedactURLQueriesInError(err)
-		retinacmd.Logger.Error("err: ", zap.Error(err))
+		getLogger().Error("err: ", zap.Error(err))
 		return fmt.Errorf("failed to create storage account client: %w", err)
 	}
 
@@ -639,12 +638,12 @@ func downloadFromBlob() error {
 	blobList, err := blobService.GetContainerReference(containerName).ListBlobs(params)
 	if err != nil {
 		err = captureUtils.RedactURLQueriesInError(err)
-		retinacmd.Logger.Error("err: ", zap.Error(err))
+		getLogger().Error("err: ", zap.Error(err))
 		return fmt.Errorf("failed to list blobstore: %w", err)
 	}
 
 	if len(blobList.Blobs) == 0 {
-		retinacmd.Logger.Error("err: ", zap.Error(err))
+		getLogger().Error("err: ", zap.Error(err))
 		return fmt.Errorf("%w: %s", ErrNoBlobsFound, *opts.Name)
 	}
 
@@ -659,7 +658,7 @@ func downloadFromBlob() error {
 		readCloser, err := blobRef.Get(&storage.GetBlobOptions{})
 		if err != nil {
 			err = captureUtils.RedactURLQueriesInError(err)
-			retinacmd.Logger.Error("err: ", zap.Error(err))
+			getLogger().Error("err: ", zap.Error(err))
 			return fmt.Errorf("failed to read from blobstore: %w", err)
 		}
 
@@ -667,14 +666,14 @@ func downloadFromBlob() error {
 		readCloser.Close()
 		if err != nil {
 			err = captureUtils.RedactURLQueriesInError(err)
-			retinacmd.Logger.Error("err: ", zap.Error(err))
+			getLogger().Error("err: ", zap.Error(err))
 			return fmt.Errorf("failed to obtain blob from blobstore: %w", err)
 		}
 
 		outputFile := filepath.Join(outputPath, blob.Name)
 		err = os.WriteFile(outputFile, blobData, 0o600)
 		if err != nil {
-			retinacmd.Logger.Error("err: ", zap.Error(err))
+			getLogger().Error("err: ", zap.Error(err))
 			return fmt.Errorf("failed to write file: %w", err)
 		}
 

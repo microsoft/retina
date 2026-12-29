@@ -11,7 +11,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var Logger *log.ZapLogger
+// NewLogger returns a scoped logger for retina-cli commands.
+func NewLogger() *log.ZapLogger {
+	return log.Logger().Named("retina-cli")
+}
 
 // RetinaClient for customer consume
 var RetinaClient *client.Retina
@@ -37,5 +40,4 @@ var Retina = &cobra.Command{
 
 func init() {
 	log.SetupZapLogger(log.GetDefaultLogOpts())
-	Logger = log.Logger().Named("retina-cli")
 }

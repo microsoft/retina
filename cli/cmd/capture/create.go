@@ -27,7 +27,6 @@ import (
 	"k8s.io/kubectl/pkg/util/i18n"
 	"k8s.io/kubectl/pkg/util/templates"
 
-	retinacmd "github.com/microsoft/retina/cli/cmd"
 	retinav1alpha1 "github.com/microsoft/retina/crd/api/v1alpha1"
 	"github.com/microsoft/retina/internal/buildinfo"
 	pkgcapture "github.com/microsoft/retina/pkg/capture"
@@ -150,7 +149,7 @@ func logTargetNamespaceSelector(capture *retinav1alpha1.Capture) {
 	if namespaceSelector == nil {
 		return
 	}
-	retinacmd.Logger.Info(fmt.Sprintf("Target pods were selected from namespaces matching %q; --namespace only sets where the capture Jobs run",
+	getLogger().Info(fmt.Sprintf("Target pods were selected from namespaces matching %q; --namespace only sets where the capture Jobs run",
 		metav1.FormatLabelSelector(namespaceSelector)))
 }
 
@@ -191,7 +190,7 @@ func create(kubeClient kubernetes.Interface) error {
 
 	jobsCreated, err := createJobs(ctx, kubeClient, capture)
 	if err != nil {
-		retinacmd.Logger.Error("Failed to create job", zap.Error(err))
+		getLogger().Error("Failed to create job", zap.Error(err))
 		return err
 	}
 
@@ -201,7 +200,7 @@ func create(kubeClient kubernetes.Interface) error {
 	// Set owner references on secrets so they are garbage-collected when the
 	// jobs are removed (by TTL, explicit deletion, or manual kubectl delete).
 	if ownerRefErr := setSecretOwnerReferences(ctx, kubeClient, capture, jobsCreated); ownerRefErr != nil {
-		retinacmd.Logger.Error("Failed to set owner references on capture secrets", zap.Error(ownerRefErr))
+		getLogger().Error("Failed to set owner references on capture secrets", zap.Error(ownerRefErr))
 	}
 
 	if opts.nowait {
@@ -209,9 +208,9 @@ func create(kubeClient kubernetes.Interface) error {
 			return startupErr
 		}
 		if opts.cleanUpAfterUpload && hasRemoteDestination(&opts) {
-			retinacmd.Logger.Info("Capture jobs will be automatically cleaned up after upload (TTL-based)")
+			getLogger().Info("Capture jobs will be automatically cleaned up after upload (TTL-based)")
 		} else {
-			retinacmd.Logger.Info("Please manually delete all capture jobs (associated secrets will be garbage-collected automatically)")
+			getLogger().Info("Please manually delete all capture jobs (associated secrets will be garbage-collected automatically)")
 		}
 		printCaptureResult(jobsCreated)
 		return nil
@@ -219,22 +218,22 @@ func create(kubeClient kubernetes.Interface) error {
 
 	// Wait until all jobs finish then delete the jobs before the timeout, otherwise print jobs created to
 	// let the customer recycle them.
-	retinacmd.Logger.Info("Waiting for capture jobs to finish")
+	getLogger().Info("Waiting for capture jobs to finish")
 
 	allJobsCompleted := waitUntilJobsComplete(ctx, kubeClient, jobsCreated)
 
 	// Delete all jobs created only if they all completed, otherwise keep the jobs for debugging.
 	if allJobsCompleted {
-		retinacmd.Logger.Info("Deleting jobs as all jobs are completed")
+		getLogger().Info("Deleting jobs as all jobs are completed")
 		jobsFailedToDelete := deleteJobs(ctx, kubeClient, jobsCreated)
 		if len(jobsFailedToDelete) != 0 {
-			retinacmd.Logger.Info("Please manually delete capture jobs failed to delete", zap.String("namespace", *opts.Namespace), zap.String("job list", strings.Join(jobsFailedToDelete, ",")))
+			getLogger().Info("Please manually delete capture jobs failed to delete", zap.String("namespace", *opts.Namespace), zap.String("job list", strings.Join(jobsFailedToDelete, ",")))
 		}
 
 		if capture.Spec.OutputConfiguration.BlobUpload != nil {
 			err = deleteSecret(ctx, kubeClient, capture.Spec.OutputConfiguration.BlobUpload)
 			if err != nil {
-				retinacmd.Logger.Error("Failed to delete capture secret, please manually delete it",
+				getLogger().Error("Failed to delete capture secret, please manually delete it",
 					zap.String("namespace", *opts.Namespace), zap.String("secret name", *capture.Spec.OutputConfiguration.BlobUpload), zap.Error(err))
 			}
 		}
@@ -242,7 +241,7 @@ func create(kubeClient kubernetes.Interface) error {
 		if capture.Spec.OutputConfiguration.S3Upload != nil && capture.Spec.OutputConfiguration.S3Upload.SecretName != "" {
 			err = deleteSecret(ctx, kubeClient, &capture.Spec.OutputConfiguration.S3Upload.SecretName)
 			if err != nil {
-				retinacmd.Logger.Error("Failed to delete capture secret, please manually delete it",
+				getLogger().Error("Failed to delete capture secret, please manually delete it",
 					zap.String("namespace", *opts.Namespace),
 					zap.String("secret name", capture.Spec.OutputConfiguration.S3Upload.SecretName),
 					zap.Error(err),
@@ -251,13 +250,13 @@ func create(kubeClient kubernetes.Interface) error {
 		}
 
 		if len(jobsFailedToDelete) == 0 && err == nil {
-			retinacmd.Logger.Info("Done for deleting jobs")
+			getLogger().Info("Done for deleting jobs")
 		}
 		return nil
 	}
 
-	retinacmd.Logger.Info("Not all job are completed in the given time")
-	retinacmd.Logger.Info("Please manually delete the Capture")
+	getLogger().Info("Not all job are completed in the given time")
+	getLogger().Info("Please manually delete the Capture")
 
 	return getCaptureAndPrintCaptureResult(ctx, kubeClient, capture.Name, *opts.Namespace)
 }
@@ -515,20 +514,20 @@ func createCaptureF(ctx context.Context, kubeClient kubernetes.Interface) (*reti
 		},
 	}
 
-	retinacmd.Logger.Info(fmt.Sprintf("Capture timestamp: %s", timestamp))
+	getLogger().Info(fmt.Sprintf("Capture timestamp: %s", timestamp))
 
 	if opts.duration != 0 {
-		retinacmd.Logger.Info(fmt.Sprintf("The capture duration is set to %s", opts.duration))
+		getLogger().Info(fmt.Sprintf("The capture duration is set to %s", opts.duration))
 		capture.Spec.CaptureConfiguration.CaptureOption.Duration = &metav1.Duration{Duration: opts.duration}
 	}
 
-	retinacmd.Logger.Info(fmt.Sprintf("Capture Jobs will be created in namespace %q", *opts.Namespace))
+	getLogger().Info(fmt.Sprintf("Capture Jobs will be created in namespace %q", *opts.Namespace))
 
 	if opts.namespaceSelectors != "" || opts.podSelectors != "" || opts.podNames != "" || opts.nodeNames != "" {
 		// if node selector is using the default value (aka hasn't been set by user), set it to nil to prevent clash
 		// with namespace/pod selectors, pod names, or explicit node names
 		if opts.nodeSelectors == DefaultNodeSelectors {
-			retinacmd.Logger.Info("Overriding default node selectors value and setting it to nil. Using namespace, pod selectors, pod names, or node names. " +
+			getLogger().Info("Overriding default node selectors value and setting it to nil. Using namespace, pod selectors, pod names, or node names. " +
 				"To use node selector, please remove namespace and pod selectors.")
 			opts.nodeSelectors = ""
 		}
@@ -584,12 +583,12 @@ func createCaptureF(ctx context.Context, kubeClient kubernetes.Interface) (*reti
 		for i := range podNameSlice {
 			podNameSlice[i] = strings.TrimSpace(podNameSlice[i])
 		}
-		retinacmd.Logger.Info(fmt.Sprintf("Capturing on specific pods: %v", podNameSlice))
+		getLogger().Info(fmt.Sprintf("Capturing on specific pods: %v", podNameSlice))
 		capture.Spec.CaptureConfiguration.CaptureTarget.PodNames = podNameSlice
 	}
 
 	if opts.maxSize != 0 {
-		retinacmd.Logger.Info(fmt.Sprintf("The capture file max size is set to %dMB", opts.maxSize))
+		getLogger().Info(fmt.Sprintf("The capture file max size is set to %dMB", opts.maxSize))
 		capture.Spec.CaptureConfiguration.CaptureOption.MaxCaptureSize = &opts.maxSize
 	}
 
@@ -600,12 +599,12 @@ func createCaptureF(ctx context.Context, kubeClient kubernetes.Interface) (*reti
 		if opts.maxSize == 0 {
 			return nil, errFileCountRequiresMaxSize
 		}
-		retinacmd.Logger.Info(fmt.Sprintf("The capture file count is set to %d (rotating buffer)", opts.fileCount))
+		getLogger().Info(fmt.Sprintf("The capture file count is set to %d (rotating buffer)", opts.fileCount))
 		capture.Spec.CaptureConfiguration.CaptureOption.FileCount = &opts.fileCount
 	}
 
 	if opts.packetSize != 0 {
-		retinacmd.Logger.Info(fmt.Sprintf("The capture packet size is set to %d bytes", opts.packetSize))
+		getLogger().Info(fmt.Sprintf("The capture packet size is set to %d bytes", opts.packetSize))
 		capture.Spec.CaptureConfiguration.CaptureOption.PacketSize = &opts.packetSize
 	}
 
@@ -614,7 +613,7 @@ func createCaptureF(ctx context.Context, kubeClient kubernetes.Interface) (*reti
 		for i := range interfaceSlice {
 			interfaceSlice[i] = strings.TrimSpace(interfaceSlice[i])
 		}
-		retinacmd.Logger.Info(fmt.Sprintf("Capturing on specific interfaces: %v", interfaceSlice))
+		getLogger().Info(fmt.Sprintf("Capturing on specific interfaces: %v", interfaceSlice))
 		capture.Spec.CaptureConfiguration.CaptureOption.Interfaces = interfaceSlice
 	}
 
@@ -625,11 +624,11 @@ func createCaptureF(ctx context.Context, kubeClient kubernetes.Interface) (*reti
 
 	// Set source/destination IP filters if provided
 	if len(sourceIPs) > 0 {
-		retinacmd.Logger.Info(fmt.Sprintf("Capturing packets with source IP in: %v", sourceIPs))
+		getLogger().Info(fmt.Sprintf("Capturing packets with source IP in: %v", sourceIPs))
 		capture.Spec.CaptureConfiguration.CaptureOption.SourceIPs = sourceIPs
 	}
 	if len(destinationIPs) > 0 {
-		retinacmd.Logger.Info(fmt.Sprintf("Capturing packets with destination IP in: %v", destinationIPs))
+		getLogger().Info(fmt.Sprintf("Capturing packets with destination IP in: %v", destinationIPs))
 		capture.Spec.CaptureConfiguration.CaptureOption.DestinationIPs = destinationIPs
 	}
 
@@ -748,7 +747,7 @@ func getCLICaptureConfig() config.CaptureConfig {
 }
 
 func createJobs(ctx context.Context, kubeClient kubernetes.Interface, capture *retinav1alpha1.Capture) ([]batchv1.Job, error) {
-	translator := pkgcapture.NewCaptureToPodTranslator(kubeClient, retinacmd.Logger, getCLICaptureConfig())
+	translator := pkgcapture.NewCaptureToPodTranslator(kubeClient, getLogger(), getCLICaptureConfig())
 	jobs, err := translator.TranslateCaptureToJobs(ctx, capture)
 	if err != nil {
 		return nil, err
@@ -776,7 +775,7 @@ func createJobs(ctx context.Context, kubeClient kubernetes.Interface, capture *r
 			return nil, err
 		}
 		jobsCreated = append(jobsCreated, *jobCreated)
-		retinacmd.Logger.Info("Packet capture job is created", zap.String("namespace", *opts.Namespace), zap.String("capture job", jobCreated.Name))
+		getLogger().Info("Packet capture job is created", zap.String("namespace", *opts.Namespace), zap.String("capture job", jobCreated.Name))
 	}
 	return jobsCreated, nil
 }
@@ -824,13 +823,13 @@ func waitForJobsToStartWithTimeout(ctx context.Context, kubeClient kubernetes.In
 			if k8serrors.IsForbidden(err) || k8serrors.IsUnauthorized(err) {
 				// Without Job status we can never confirm whether a recorded FailedCreate
 				// later recovered, so a cached failure can no longer be trusted as final.
-				retinacmd.Logger.Warn("Cannot check capture job startup because jobs could not be listed", zap.Error(err))
+				getLogger().Warn("Cannot check capture job startup because jobs could not be listed", zap.Error(err))
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					return ctxErr //nolint:wrapcheck //internal return
 				}
 				return nil
 			}
-			retinacmd.Logger.Warn("Failed to list jobs while checking capture job startup", zap.Error(err))
+			getLogger().Warn("Failed to list jobs while checking capture job startup", zap.Error(err))
 		}
 
 		events, err := kubeClient.CoreV1().Events(jobs[0].Namespace).List(startupCtx, metav1.ListOptions{FieldSelector: eventSelector})
@@ -838,13 +837,13 @@ func waitForJobsToStartWithTimeout(ctx context.Context, kubeClient kubernetes.In
 		case err == nil:
 			recordFailedCreates(events.Items, pendingJobs, failedCreates)
 		case k8serrors.IsForbidden(err) || k8serrors.IsUnauthorized(err):
-			retinacmd.Logger.Warn("Cannot check capture job startup because events could not be listed", zap.Error(err))
+			getLogger().Warn("Cannot check capture job startup because events could not be listed", zap.Error(err))
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr //nolint:wrapcheck //internal return
 			}
 			return jobStartupResult(jobs, failedCreates)
 		default:
-			retinacmd.Logger.Warn("Failed to list events while checking capture job startup", zap.Error(err))
+			getLogger().Warn("Failed to list events while checking capture job startup", zap.Error(err))
 		}
 
 		if len(pendingJobs) == 0 {
@@ -915,7 +914,7 @@ func jobStartupTimeoutResult(jobs []batchv1.Job, pendingJobs map[types.UID]batch
 			pendingNames = append(pendingNames, jobs[i].Name)
 		}
 	}
-	retinacmd.Logger.Warn("Capture job startup could not be confirmed before timeout", zap.Strings("jobs", pendingNames))
+	getLogger().Warn("Capture job startup could not be confirmed before timeout", zap.Strings("jobs", pendingNames))
 	return nil
 }
 
@@ -942,7 +941,7 @@ func waitUntilJobsComplete(ctx context.Context, kubeClient kubernetes.Interface,
 	if period >= deadline {
 		period = deadline / MinPollAttempts
 	}
-	retinacmd.Logger.Info(fmt.Sprintf("Waiting timeout is set to %s", deadline))
+	getLogger().Info(fmt.Sprintf("Waiting timeout is set to %s", deadline))
 
 	ctx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
@@ -954,7 +953,7 @@ func waitUntilJobsComplete(ctx context.Context, kubeClient kubernetes.Interface,
 		for _, job := range jobs {
 			jobRet, err := kubeClient.BatchV1().Jobs(job.Namespace).Get(ctx, job.Name, metav1.GetOptions{})
 			if err != nil {
-				retinacmd.Logger.Error("Failed to get job", zap.String("namespace", job.Namespace), zap.String("job name", job.Name), zap.Error(err))
+				getLogger().Error("Failed to get job", zap.String("namespace", job.Namespace), zap.String("job name", job.Name), zap.Error(err))
 				jobsIncompleted = append(jobsIncompleted, job.Name)
 				continue
 			}
@@ -966,7 +965,7 @@ func waitUntilJobsComplete(ctx context.Context, kubeClient kubernetes.Interface,
 		}
 
 		if len(jobsIncompleted) != 0 {
-			retinacmd.Logger.Info("Not all jobs are completed",
+			getLogger().Info("Not all jobs are completed",
 				zap.String("namespace", *opts.Namespace),
 				zap.String("Completed jobs", strings.Join(jobsCompleted, ",")),
 				zap.String("Uncompleted packet capture jobs", strings.Join(jobsIncompleted, ",")),
@@ -992,7 +991,7 @@ func deleteJobs(ctx context.Context, kubeClient kubernetes.Interface, jobs []bat
 		})
 		if err != nil {
 			jobsFailedtoDelete = append(jobsFailedtoDelete, job.Name)
-			retinacmd.Logger.Error("Failed to delete job", zap.String("namespace", job.Namespace), zap.String("job name", job.Name), zap.Error(err))
+			getLogger().Error("Failed to delete job", zap.String("namespace", job.Namespace), zap.String("job name", job.Name), zap.Error(err))
 		}
 	}
 	return jobsFailedtoDelete

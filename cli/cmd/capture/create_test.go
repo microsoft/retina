@@ -16,7 +16,6 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
-	retinacmd "github.com/microsoft/retina/cli/cmd"
 	retinav1alpha1 "github.com/microsoft/retina/crd/api/v1alpha1"
 	"github.com/microsoft/retina/internal/buildinfo"
 	captureUtils "github.com/microsoft/retina/pkg/capture/utils"
@@ -392,9 +391,9 @@ func TestCreateCaptureCommand_PodNamesClearsDefaultNodeSelector(t *testing.T) {
 func observeLogs(t *testing.T) *observer.ObservedLogs {
 	t.Helper()
 	core, observedLogs := observer.New(zap.InfoLevel)
-	originalLogger := retinacmd.Logger
-	retinacmd.Logger = &retinalog.ZapLogger{Logger: zap.New(core)}
-	t.Cleanup(func() { retinacmd.Logger = originalLogger })
+	originalLogger := opts.logger
+	opts.logger = &retinalog.ZapLogger{Logger: zap.New(core)}
+	t.Cleanup(func() { opts.logger = originalLogger })
 	return observedLogs
 }
 
@@ -1581,9 +1580,9 @@ func TestWaitForJobsToStartPendingTimeoutIsBestEffort(t *testing.T) {
 func TestWaitForJobsToStartWarnsWhenStartupIsUnconfirmed(t *testing.T) {
 	job := batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "capture-job", Namespace: testNamespace, UID: types.UID("capture-job-uid")}}
 	core, observedLogs := observer.New(zap.WarnLevel)
-	originalLogger := retinacmd.Logger
-	retinacmd.Logger = &retinalog.ZapLogger{Logger: zap.New(core)}
-	defer func() { retinacmd.Logger = originalLogger }()
+	originalLogger := opts.logger
+	opts.logger = &retinalog.ZapLogger{Logger: zap.New(core)}
+	defer func() { opts.logger = originalLogger }()
 
 	err := waitForJobsToStartWithTimeout(context.Background(), fake.NewClientset(&job), []batchv1.Job{job}, 20*time.Millisecond)
 
