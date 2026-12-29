@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"time"
 
+	retinacmd "github.com/microsoft/retina/cli/cmd"
+	retinalog "github.com/microsoft/retina/pkg/log"
 	"github.com/spf13/cobra"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/client-go/kubernetes"
@@ -130,10 +132,18 @@ type Opts struct {
 	quietOutput        bool
 	absoluteSeq        bool
 	dontVerifyChecksum bool
+	logger             *retinalog.ZapLogger
 }
 
 var opts = Opts{
 	Name: new(string),
+}
+
+func getLogger() *retinalog.ZapLogger {
+	if opts.logger == nil {
+		opts.logger = retinacmd.NewLogger()
+	}
+	return opts.logger
 }
 
 const DefaultName = "retina-capture"
@@ -145,6 +155,7 @@ func NewCommand(kubeClient kubernetes.Interface) *cobra.Command {
 		Long:  "Capture network traffic from pods in a Kubernetes cluster.",
 	}
 
+	opts.logger = retinacmd.NewLogger()
 	opts.ConfigFlags = *genericclioptions.NewConfigFlags(true)
 	opts.AddFlags(capture.PersistentFlags())
 	if nsFlag := capture.PersistentFlags().Lookup("namespace"); nsFlag != nil {
