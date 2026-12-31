@@ -7,3 +7,6 @@ logLevel: info
 enableRetinaEndpoint: true
 remoteContext: true
 telemetryInterval: "15m"
+captureNodeScopeAllowedNamespaces:
+  - kube-system
+  - netops

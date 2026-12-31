@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/microsoft/retina/pkg/capture"
@@ -17,7 +19,13 @@ var (
 	DefaultTelemetryInterval         = 5 * time.Minute
 	ErrorTelemetryIntervalTooSmall   = fmt.Errorf("telemetryInterval smaller than %v is not allowed", MinTelemetryInterval)
 	ErrCaptureHostPathBaseDirInvalid = errors.New("captureHostPathBaseDir must be an absolute path free of NTFS-reserved characters, control characters, and cmd.exe operators")
+
+	// Overridable in tests.
+	podNamespaceEnvVar          = "POD_NAMESPACE"
+	serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 )
+
+const captureNodeScopeAllowedNamespacesKey = "captureNodeScopeAllowedNamespaces"
 
 type OperatorConfig struct {
 	config.CaptureConfig `mapstructure:",squash"`
@@ -47,6 +55,20 @@ func GetConfig(cfgFileName string) (*OperatorConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error unmarshalling config: %w", err)
 	}
+	cfg.EnforceCaptureScopeNamespaceAllowlist = true
+
+	// If omitted, default the scoped-Capture allowlist to the operator's own
+	// namespace. An explicit list, including an explicit [], is kept as written.
+	if !viper.InConfig(captureNodeScopeAllowedNamespacesKey) || !viper.IsSet(captureNodeScopeAllowedNamespacesKey) {
+		if ns := operatorNamespace(); ns != "" {
+			log.Printf("%s is not set, defaulting to the operator namespace %q", captureNodeScopeAllowedNamespacesKey, ns)
+			cfg.CaptureNodeScopeAllowedNamespaces = []string{ns}
+		} else {
+			log.Printf("WARNING: %s is not set and the operator namespace could not be determined; "+
+				"node-wide and cross-namespace Captures will be rejected until %s is set",
+				captureNodeScopeAllowedNamespacesKey, captureNodeScopeAllowedNamespacesKey)
+		}
+	}
 
 	// If unset, default telemetry interval to 5 minutes.
 	if cfg.TelemetryInterval == 0 {
@@ -70,4 +92,18 @@ func GetConfig(cfgFileName string) (*OperatorConfig, error) {
 	cfg.CaptureHostPathBaseDir = cleanedBaseDir
 
 	return &cfg, nil
+}
+
+// operatorNamespace returns the namespace the operator runs in, from the
+// POD_NAMESPACE env var or the Pod's service account namespace file, or "" if
+// neither is available.
+func operatorNamespace() string {
+	if ns := strings.TrimSpace(os.Getenv(podNamespaceEnvVar)); ns != "" {
+		return ns
+	}
+	data, err := os.ReadFile(serviceAccountNamespaceFile)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }

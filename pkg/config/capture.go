@@ -23,6 +23,14 @@ type CaptureConfig struct {
 	// JobNumLimit indicates the maximum number of jobs that can be created for each Capture.
 	CaptureJobNumLimit int `yaml:"captureJobNumLimit"`
 
+	// CaptureNodeScopeAllowedNamespaces lists namespaces from which node-wide or
+	// cross-namespace Capture CRs may be submitted.
+	CaptureNodeScopeAllowedNamespaces []string `yaml:"captureNodeScopeAllowedNamespaces"`
+	// EnforceCaptureScopeNamespaceAllowlist is enabled by the operator config
+	// loader. The CLI uses the same translator but does not apply the operator's
+	// namespace policy.
+	EnforceCaptureScopeNamespaceAllowlist bool `yaml:"-" mapstructure:"-"`
+
 	// EnableManagedStorageAccount indicates whether a managed storage account will be created to store the captured network artifacts.
 	EnableManagedStorageAccount bool `yaml:"enableManagedStorageAccount"`
 	// AzureCredentialConfig indicates the path of Azure credential configuration file.
